@@ -393,14 +393,14 @@ public abstract class ObjectAnalyzer {
 			foundWrite.put(
 					name,
 					Settings.createEncoder(
-							new Reflection.ReadMethod(mget),
+							new Reflection.ReadMethod(mget, json.lambdaAccessor),
 							name,
 							json,
 							isUnknown ? null : concreteType));
 			foundRead.put(
 					name,
 					Settings.createDecoder(
-							new Reflection.SetMethod(mset),
+							new Reflection.SetMethod(mset, json.lambdaAccessor),
 							name,
 							json,
 							false,

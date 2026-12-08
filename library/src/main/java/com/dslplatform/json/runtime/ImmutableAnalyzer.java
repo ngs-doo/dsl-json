@@ -444,7 +444,7 @@ public abstract class ImmutableAnalyzer {
 			found.put(
 					name,
 					Settings.createEncoder(
-							new Reflection.ReadMethod(mget),
+							new Reflection.ReadMethod(mget, json.lambdaAccessor),
 							name,
 							json,
 							isUnknown ? null : concreteType));

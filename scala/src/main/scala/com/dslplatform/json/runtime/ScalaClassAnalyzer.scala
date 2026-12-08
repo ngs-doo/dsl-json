@@ -367,7 +367,7 @@ object ScalaClassAnalyzer {
       val writeProps = arguments.filter(_.name.nonEmpty).flatMap { ti =>
         raw.getMethods.find(it => it.getName == ti.name && it.getParameterCount == 0).map { m =>
           Settings.createEncoder(
-            new Reflection.ReadMethod(m),
+            new Reflection.ReadMethod(m, json.lambdaAccessor),
             ti.name,
             json,
             if (ti.isUnknown) null else ti.concreteType)
@@ -492,7 +492,7 @@ object ScalaClassAnalyzer {
       val writeProps = arguments.filter(_.name.nonEmpty).flatMap { ti =>
         raw.getMethods.find(it => it.getName == ti.name && it.getParameterCount == 0).map { m =>
           Settings.createEncoder(
-            new Reflection.ReadMethod(m),
+            new Reflection.ReadMethod(m, json.lambdaAccessor),
             ti.name,
             json,
             if (ti.isUnknown) null else ti.concreteType)
@@ -632,7 +632,7 @@ object ScalaClassAnalyzer {
             foundWrite.put(
               name,
               Settings.createEncoder(
-                new Reflection.ReadMethod(mget),
+                new Reflection.ReadMethod(mget, json.lambdaAccessor),
                 name,
                 json,
                 if (isUnknown) null else concreteType))
@@ -640,7 +640,7 @@ object ScalaClassAnalyzer {
               foundRead.put(
                 name,
                 Settings.createDecoder(
-                  new Reflection.SetMethod(mset),
+                  new Reflection.SetMethod(mset, json.lambdaAccessor),
                   name,
                   json,
                   false,

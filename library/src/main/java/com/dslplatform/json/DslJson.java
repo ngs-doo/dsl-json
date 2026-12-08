@@ -84,6 +84,10 @@ public class DslJson<TContext> implements UnknownSerializer, TypeLookup {
 	 * object will be serialized in such a way. Regardless of this value deserialization will support all formats.
 	 */
 	public final boolean allowArrayFormat;
+	/**
+	 * See {@link Settings#lambdaAccessor(int)}.
+	 */
+	public final int lambdaAccessor;
 
 	protected final StringCache keyCache;
 	protected final StringCache valuesCache;
@@ -131,6 +135,7 @@ public class DslJson<TContext> implements UnknownSerializer, TypeLookup {
 		private boolean omitDefaults;
 		private boolean omitNulls;
 		private boolean allowArrayFormat;
+		private int lambdaAccessor = 5;
 		private StringCache keyCache;
 		private StringCache valuesCache;
 		private int fromServiceLoader;
@@ -218,6 +223,20 @@ public class DslJson<TContext> implements UnknownSerializer, TypeLookup {
 		 */
 		public Settings<TContext> allowArrayFormat(boolean allowArrayFormat) {
 			this.allowArrayFormat = allowArrayFormat;
+			return this;
+		}
+
+		/**
+		 * Lambda accessors are significantly faster than {@link java.lang.reflect.Method#invoke}, but
+		 * generating them costs time and metaspace, so conversion is deferred until an accessor proves
+		 * to be hot.
+		 *
+		 * @param lambdaAccessor usages after which to generate the accessor lambda; 0 converts during analysis,
+		 *                       positive values convert lazily (default 5), negative values disable generation
+		 * @return itself
+		 */
+		public Settings<TContext> lambdaAccessor(int lambdaAccessor) {
+			this.lambdaAccessor = lambdaAccessor;
 			return this;
 		}
 
@@ -517,6 +536,7 @@ public class DslJson<TContext> implements UnknownSerializer, TypeLookup {
 		this.omitDefaults = settings.omitDefaults;
 		this.omitNulls = settings.omitNulls;
 		this.allowArrayFormat = settings.allowArrayFormat;
+		this.lambdaAccessor = settings.lambdaAccessor;
 		this.keyCache = settings.keyCache;
 		this.valuesCache = settings.valuesCache;
 		this.unknownNumbers = settings.unknownNumbers;

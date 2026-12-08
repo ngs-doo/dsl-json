@@ -969,4 +969,19 @@ public class ReflectionTest {
 		Assert.assertEquals("abc", deser.getName());
 		Assert.assertEquals(true, deser.active);
 	}
+
+	@Test
+	public void testLambdaAccessor() throws IOException {
+		SimpleClass sc = new SimpleClass();
+		sc.x = 12;
+		sc.setY("abc");
+		for (int i = 0; i <= json.lambdaAccessor + 1; i++) {
+			ByteArrayOutputStream baos = new ByteArrayOutputStream();
+			json.serialize(sc, baos);
+			ByteArrayInputStream bais = new ByteArrayInputStream(baos.toByteArray());
+			SimpleClass sc2 = json.deserialize(SimpleClass.class, bais);
+			Assert.assertEquals(sc.x, sc2.x);
+			Assert.assertEquals(sc.getY(), sc2.getY());
+		}
+	}
 }

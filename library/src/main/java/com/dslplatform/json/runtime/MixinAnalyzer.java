@@ -162,7 +162,7 @@ public abstract class MixinAnalyzer {
 			foundWrite.put(
 					name,
 					Settings.createEncoder(
-							new Reflection.ReadMethod(mget),
+							new Reflection.ReadMethod(mget, json.lambdaAccessor),
 							name,
 							json,
 							isUnknown ? null : concreteType));
