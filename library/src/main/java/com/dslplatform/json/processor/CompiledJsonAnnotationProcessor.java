@@ -501,6 +501,17 @@ public class CompiledJsonAnnotationProcessor extends AbstractProcessor {
 				code.append("new ").append(findConverterName(target)).append(".ArrayFormatConverter(__dsljson));\n");
 			} else if (!target.formats.contains(CompiledJson.Format.ARRAY)) {
 				code.append("new ").append(findConverterName(target)).append(".ObjectFormatConverter(__dsljson));\n");
+			} else {
+				code.append("new com.dslplatform.json.runtime.FormatDescription(");
+				code.append(target.element.getQualifiedName()).append(".class, ");
+				code.append("new ").append(findConverterName(target)).append(".ObjectFormatConverter(__dsljson), ");
+				code.append("new ").append(findConverterName(target)).append(".ArrayFormatConverter(__dsljson), ");
+				if (target.isObjectFormatFirst) code.append("true, ");
+				else code.append("false, ");
+				String targetAlias = target.deserializeName.isEmpty()
+						? target.element.getQualifiedName().toString()
+						: target.deserializeName;
+				code.append("\"").append(targetAlias).append("\", __dsljson));\n");
 			}
 		}
 

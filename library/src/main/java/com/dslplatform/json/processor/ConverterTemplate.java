@@ -376,7 +376,12 @@ class ConverterTemplate {
 		}
 		if (type instanceof WildcardType) {
 			WildcardType wt = (WildcardType) type;
-			createTypeSignature(wt.getExtendsBound(), typeVariableIndexes, genericSignatures, builder);
+			TypeMirror bound = wt.getExtendsBound();
+			if (bound != null) {
+				createTypeSignature(bound, typeVariableIndexes, genericSignatures, builder);
+			} else {
+				builder.append("java.lang.Object");
+			}
 			return;
 		}
 		//TODO: not sure if there are some shenanigans with type signatures, so try the original one first
@@ -721,7 +726,7 @@ class ConverterTemplate {
 			if (!attr.canWriteOutput()) continue;
 			String defaultValue = context.getDefault(attr);
 
-			boolean checkDefaults = attr.includeToMinimal != JsonAttribute.IncludePolicy.ALWAYS;
+			boolean checkDefaults = attr.includeToMinimal != JsonAttribute.IncludePolicy.ALWAYS && !attr.mandatory;
 			boolean isPrimitive = !attr.typeName.equals(Analysis.objectName(attr.typeName));
 			String readValue = "instance." + attr.readProperty;
 

@@ -1,14 +1,17 @@
 lazy val root = (project in file(".")
   settings (commonSettings ++ publishSettings)
   settings(
-    version := "2.1.0",
+    version := "2.2.0",
     libraryDependencies ++= Seq(
-      "com.dslplatform" % "dsl-json" % "2.1.0",
+      "com.dslplatform" % "dsl-json" % "2.2.0",
       "org.scala-lang" % "scala-reflect" % scalaVersion.value,
       "org.specs2" %% "specs2-scalacheck" % "4.5.1" % Test,
-      "javax.json.bind" % "javax.json.bind-api" % "1.0" % Test
+      "org.scala-lang" % "scala-compiler" % scalaVersion.value % Test,
+      "javax.json.bind" % "javax.json.bind-api" % "1.0" % Test,
+      "com.fasterxml.jackson.core" % "jackson-annotations" % "2.16.1" % Test
     ),
-    name := "DSL-JSON Scala"
+    name := "DSL-JSON Scala",
+    Test / fork := true
   )
 )
 

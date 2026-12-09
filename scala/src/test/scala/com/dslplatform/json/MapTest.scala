@@ -68,5 +68,12 @@ class MapTest extends Specification with ScalaCheck {
       mutable.Map("a" -> 1) === value
       "java.lang.Integer" === value.values.head.asInstanceOf[Any].getClass.getTypeName
     }
+    "null map is rejected — a bare non-Option type is never null" >> {
+      val input = "null".getBytes("UTF-8")
+      dslJson.decode[Map[String, Int]](input) must throwA[ParsingException].like {
+        case e => e.getMessage must contain("Expecting '{' for map start")
+      }
+      dslJson.decode[mutable.Map[String, Int]](input) must throwA[ParsingException]
+    }
   }
 }

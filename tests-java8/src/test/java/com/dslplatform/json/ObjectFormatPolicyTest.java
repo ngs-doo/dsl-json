@@ -287,6 +287,33 @@ public class ObjectFormatPolicyTest {
 		Assert.assertNull(res.description);
 	}
 
+	@CompiledJson
+	static class MandatoryWrite {
+		@JsonAttribute(mandatory = true)
+		public int req;
+
+		public int plain;
+
+		@JsonAttribute(mandatory = true)
+		public String opt;
+	}
+
+	@Test
+	public void testMandatoryForcesWriteUnderMinimal() throws IOException {
+		MandatoryWrite m = new MandatoryWrite();
+		// Mandatory fields are written even at defaults; plain is omitted (Java has no default-inference).
+		String minimal = serialize(dslJsonMinimal, m);
+		Assert.assertTrue(minimal.contains("\"req\":0"));
+		Assert.assertTrue(minimal.contains("\"opt\":null"));
+		Assert.assertFalse(minimal.contains("\"plain\""));
+
+		// full serialization writes everything regardless of the omit policy
+		String full = serialize(dslJsonFull, m);
+		Assert.assertTrue(full.contains("\"req\":0"));
+		Assert.assertTrue(full.contains("\"plain\":0"));
+		Assert.assertTrue(full.contains("\"opt\":null"));
+	}
+
 	private static String serialize(DslJson<?> dslJson, Object instance) throws IOException {
 		JsonWriter jsonWriter = dslJson.newWriter();
 		dslJson.serialize(jsonWriter, instance);

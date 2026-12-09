@@ -40,6 +40,25 @@ class CollectionTest extends Specification with ScalaCheck {
       Seq(1) === value
       "java.lang.Integer" === value.head.asInstanceOf[Any].getClass.getTypeName
     }
+    "null seq is rejected — a bare non-Option type is never null" >> {
+      val input = "null".getBytes("UTF-8")
+      dslJson.decode[List[Int]](input) must throwA[ParsingException].like {
+        case e => e.getMessage must contain("Expecting '[' for array start")
+      }
+    }
+    "null collections are rejected — a bare non-Option type is never null" >> {
+      val input = "null".getBytes("UTF-8")
+      dslJson.decode[Seq[Int]](input) must throwA[ParsingException]
+      dslJson.decode[Vector[Int]](input) must throwA[ParsingException]
+      dslJson.decode[Set[Int]](input) must throwA[ParsingException]
+      dslJson.decode[collection.mutable.ArrayBuffer[Int]](input) must throwA[ParsingException]
+    }
+    "null array is rejected — a bare non-Option type is never null" >> {
+      val input = "null".getBytes("UTF-8")
+      dslJson.decode[Array[String]](input) must throwA[ParsingException].like {
+        case e => e.getMessage must contain("Expecting '[' for array start")
+      }
+    }
     "opt seq opt long deserialize" >> {
       val input = "[1]".getBytes("UTF-8")
       val value = dslJson.decode[Option[Seq[Option[Long]]]](input)

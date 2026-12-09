@@ -1145,8 +1145,8 @@ public class Analysis {
 		}
 		if (type.getKind() == TypeKind.WILDCARD) {
 			WildcardType wt = (WildcardType) type;
-			TypeMirror ext = unpackType(wt.getExtendsBound(), types);
-			TypeMirror sb = unpackType(wt.getSuperBound(), types);
+			TypeMirror ext = wt.getExtendsBound() != null ? unpackType(wt.getExtendsBound(), types) : null;
+			TypeMirror sb = wt.getSuperBound() != null ? unpackType(wt.getSuperBound(), types) : null;
 			return types.getWildcardType(ext, sb);
 		}
 		if (type instanceof DeclaredType) {
@@ -1749,7 +1749,16 @@ public class Analysis {
 
 			case WILDCARD:
 				WildcardType wt = (WildcardType)target;
-				analyzePartsRecursively(wt.getExtendsBound(), parts, usedTypes);
+				TypeMirror bound = wt.getExtendsBound();
+				if (bound != null) {
+					analyzePartsRecursively(bound, parts, usedTypes);
+				} else {
+					// unbounded or super-bounded wildcard: the implicit upper bound is
+					// Object, which the processor never supports as a value type — recording
+					// it as an unknown part lets the existing "unknown type" diagnostic report
+					// it gracefully (or the signature builders map it when unknown types are allowed)
+					parts.put("java.lang.Object", PartKind.UNKNOWN);
+				}
 				break;
 
 			default:
@@ -2008,7 +2017,12 @@ public class Analysis {
 			builder.append("[]");
 		} else if (type.getKind() == TypeKind.WILDCARD) {
 			WildcardType wt = (WildcardType)type;
-			createTypeSignature(types, wt.getExtendsBound(), genericSignatures, builder);
+			TypeMirror bound = wt.getExtendsBound();
+			if (bound != null) {
+				createTypeSignature(types, bound, genericSignatures, builder);
+			} else {
+				builder.append("java.lang.Object");
+			}
 		} else if (type instanceof TypeVariable) {
 			TypeMirror mirror = genericSignatures.get(typeName);
 			if (mirror != null && mirror != type) {

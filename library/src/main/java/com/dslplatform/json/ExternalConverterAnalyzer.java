@@ -4,10 +4,15 @@ import java.util.*;
 
 class ExternalConverterAnalyzer {
 	private final Set<String> lookedUpClasses = new HashSet<String>();
+	private final Set<String> appliedClasses = java.util.concurrent.ConcurrentHashMap.newKeySet();
 	private final ClassLoader[] classLoaders;
 
 	ExternalConverterAnalyzer(Collection<ClassLoader> classLoaders) {
 		this.classLoaders = classLoaders.toArray(new ClassLoader[0]);
+	}
+
+	boolean isApplied(Class<?> manifest) {
+		return manifest != null && appliedClasses.contains(manifest.getName());
 	}
 
 	synchronized boolean tryFindConverter(Class<?> manifest, DslJson<?> dslJson) {
@@ -21,6 +26,7 @@ class ExternalConverterAnalyzer {
 					if (!Configuration.class.isAssignableFrom(converterClass)) continue;
 					Configuration converter = (Configuration) converterClass.newInstance();
 					converter.configure(dslJson);
+					appliedClasses.add(className);
 					return true;
 				} catch (ClassNotFoundException ignored) {
 				} catch (IllegalAccessException ignored) {

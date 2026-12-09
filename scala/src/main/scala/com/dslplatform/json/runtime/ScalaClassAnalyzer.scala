@@ -20,11 +20,12 @@ object ScalaClassAnalyzer {
       case pt: ParameterizedType =>
         pt.getRawType match {
           case rc: Class[_] =>
-            analyze(manifest, rc, dslJson, reading = true) match {
-            case Some(Left(fd)) => fd
-            case Some(Right(id)) => id
-            case _ => null
-          }
+            if (dslJson.isExternalConverterApplied(rc)) null
+            else analyze(manifest, rc, dslJson, reading = true) match {
+              case Some(Left(fd)) => fd
+              case Some(Right(id)) => id
+              case _ => null
+            }
           case _ => null
         }
       case _ => null
@@ -33,10 +34,16 @@ object ScalaClassAnalyzer {
 
   val Binder: DslJson.ConverterFactory[JsonReader.BindObject[_]] = (manifest: JavaType, dslJson: DslJson[_]) => {
     manifest match {
-      case cl: Class[_] => analyze(manifest, cl, dslJson, reading = true) match {
-        case Some(Left(fd)) => fd
-        case _ => null
-      }
+      case cl: Class[_] =>
+        if (dslJson.getRegisteredDecoders.contains(manifest)) {
+          dslJson.tryFindReader(manifest) match {
+            case b: JsonReader.BindObject[_] => b
+            case _ => null
+          }
+        } else analyze(manifest, cl, dslJson, reading = true) match {
+          case Some(Left(fd)) => fd
+          case _ => null
+        }
       case pt: ParameterizedType =>
         pt.getRawType match {
           case rc: Class[_] => analyze(manifest, rc, dslJson, reading = false) match {
@@ -58,11 +65,13 @@ object ScalaClassAnalyzer {
       }
       case pt: ParameterizedType =>
         pt.getRawType match {
-          case rc: Class[_] => analyze(manifest, rc, dslJson, reading = false) match {
-            case Some(Left(fd)) => fd
-            case Some(Right(id)) => id
-            case _ => null
-          }
+          case rc: Class[_] =>
+            if (dslJson.isExternalConverterApplied(rc)) null
+            else analyze(manifest, rc, dslJson, reading = false) match {
+              case Some(Left(fd)) => fd
+              case Some(Right(id)) => id
+              case _ => null
+            }
           case _ => null
         }
       case _ => null
@@ -72,22 +81,27 @@ object ScalaClassAnalyzer {
   private class LazyImmutableDescription(json: DslJson[_], manifest: JavaType) extends JsonWriter.WriteObject[AnyRef] with JsonReader.ReadObject[AnyRef] {
     private var encoder: Option[JsonWriter.WriteObject[AnyRef]] = None
     private var decoder: Option[JsonReader.ReadObject[AnyRef]] = None
-    var resolved: Option[ImmutableDescription[AnyRef]] = None
+    private var resolved: Option[ImmutableDescription[AnyRef]] = None
+    private val resolutionComplete = new java.util.concurrent.CountDownLatch(1)
+
+    def resolve(converter: ImmutableDescription[AnyRef]): Unit = {
+      resolved = Some(converter)
+      resolutionComplete.countDown()
+    }
+
+    def release(): Unit = resolutionComplete.countDown()
 
     private def checkSignatureNotFound() = {
-      var i = 0
-      while (i < 50) {
+      if (resolved.isEmpty) {
         try {
-          Thread.sleep(100)
+          resolutionComplete.await(5, java.util.concurrent.TimeUnit.SECONDS)
         } catch {
           case e: InterruptedException => throw new ConfigurationException(e)
         }
-        if (resolved.nonEmpty) {
-          encoder = Some(resolved.get.asInstanceOf[JsonWriter.WriteObject[AnyRef]])
-          decoder = Some(resolved.get.asInstanceOf[JsonReader.ReadObject[AnyRef]])
-          i = 50
-        }
-        i += 1
+      }
+      resolved.foreach { c =>
+        encoder = Some(c.asInstanceOf[JsonWriter.WriteObject[AnyRef]])
+        decoder = Some(c.asInstanceOf[JsonReader.ReadObject[AnyRef]])
       }
       resolved.isEmpty
     }
@@ -119,23 +133,28 @@ object ScalaClassAnalyzer {
     private var encoder: Option[JsonWriter.WriteObject[AnyRef]] = None
     private var decoder: Option[JsonReader.ReadObject[AnyRef]] = None
     private var binder: Option[JsonReader.BindObject[AnyRef]] = None
-    var resolved: Option[ObjectFormatDescription[AnyRef, AnyRef]] = None
+    private var resolved: Option[ObjectFormatDescription[AnyRef, AnyRef]] = None
+    private val resolutionComplete = new java.util.concurrent.CountDownLatch(1)
+
+    def resolve(converter: ObjectFormatDescription[AnyRef, AnyRef]): Unit = {
+      resolved = Some(converter)
+      resolutionComplete.countDown()
+    }
+
+    def release(): Unit = resolutionComplete.countDown()
 
     private def checkSignatureNotFound() = {
-      var i = 0
-      while (i < 50) {
+      if (resolved.isEmpty) {
         try {
-          Thread.sleep(100)
+          resolutionComplete.await(5, java.util.concurrent.TimeUnit.SECONDS)
         } catch {
           case e: InterruptedException => throw new ConfigurationException(e)
         }
-        if (resolved.nonEmpty) {
-          encoder = Some(resolved.get.asInstanceOf[JsonWriter.WriteObject[AnyRef]])
-          decoder = Some(resolved.get.asInstanceOf[JsonReader.ReadObject[AnyRef]])
-          binder = Some(resolved.get.asInstanceOf[JsonReader.BindObject[AnyRef]])
-          i = 50
-        }
-        i += 1
+      }
+      resolved.foreach { c =>
+        encoder = Some(c.asInstanceOf[JsonWriter.WriteObject[AnyRef]])
+        decoder = Some(c.asInstanceOf[JsonReader.ReadObject[AnyRef]])
+        binder = Some(c.asInstanceOf[JsonReader.BindObject[AnyRef]])
       }
       resolved.isEmpty
     }
@@ -200,6 +219,7 @@ object ScalaClassAnalyzer {
     !(classOf[scala.collection.Iterable[_]].isAssignableFrom(raw) ||
       classOf[java.lang.Iterable[_]].isAssignableFrom(raw) ||
       classOf[AnyRef] == manifest ||
+      raw.isEnum || // enums belong to the runtime EnumAnalyzer, never to class analysis
       (raw.getModifiers & Modifier.ABSTRACT) != 0 ||
       raw.isInterface ||
       (raw.getDeclaringClass != null && (raw.getModifiers & Modifier.STATIC) == 0) ||
@@ -364,51 +384,61 @@ object ScalaClassAnalyzer {
       val tmp = new LazyImmutableDescription(json, manifest)
       val oldWriter = json.registerWriter(manifest, tmp)
       val oldReader = json.registerReader(manifest, tmp)
-      val writeProps = arguments.filter(_.name.nonEmpty).flatMap { ti =>
-        raw.getMethods.find(it => it.getName == ti.name && it.getParameterCount == 0).map { m =>
-          Settings.createEncoder(
-            new Reflection.ReadMethod(m, json.lambdaAccessor),
-            ti.name,
-            json,
-            if (ti.isUnknown) null else ti.concreteType)
-        }
-      }.toArray
-      val readProps = arguments.flatMap { ti =>
-        if (ti.name.isEmpty) {
-          None
-        } else if (ti.isUnknown || json.tryFindWriter(ti.concreteType) != null && json.tryFindReader(ti.concreteType) != null) {
-          val isNullable = ti.rawType.getTypeName.startsWith("scala.Option<")
-          val writeProp = new WriteProperty(json, ti.concreteType, ctor)
-          Some(new DecodePropertyInfo[JsonReader.ReadObject[_]](ti.name, false, ti.getDefault.isEmpty, ti.index, !isNullable, writeProp))
-        } else None
-      }.toArray
-      val emptyArgs = arguments.count(_.name.isEmpty)
-      if (params.size == writeProps.length + emptyArgs && (!reading || params.size == readProps.length + emptyArgs)) {
-        val defArgs = setupDefaults(params, arguments, json)
-        val converter = new ImmutableDescription[AnyRef](
-          manifest,
-          defArgs,
-          new Settings.Function[Array[AnyRef], AnyRef] {
-            override def apply(args: Array[AnyRef]): AnyRef = ctor.newInstance(args:_*)
-          },
-          writeProps,
-          readProps,
-          !json.omitDefaults,
-          true)
-        tmp.resolved = Some(converter)
-        json.registerWriter(manifest, converter)
-        //TODO: since nested case classes have their type signatures broken allow encoding,
-        //TODO: but don't allow decoding if some types are erased
-        if (params.size == readProps.length + emptyArgs) {
-          json.registerReader(manifest, converter)
+      try {
+        val writeProps = arguments.filter(_.name.nonEmpty).flatMap { ti =>
+          raw.getMethods.find(it => it.getName == ti.name && it.getParameterCount == 0).map { m =>
+            Settings.createEncoder(
+              coercedRead(ti.rawType, new Reflection.ReadMethod(m, json.lambdaAccessor), json),
+              ti.name,
+              json,
+              if (ti.isUnknown) null else ti.concreteType)
+          }
+        }.toArray
+        val readProps = arguments.flatMap { ti =>
+          if (ti.name.isEmpty) {
+            None
+          } else if (ti.isUnknown || json.tryFindWriter(ti.concreteType) != null && json.tryFindReader(ti.concreteType) != null) {
+            val isNullable = ti.rawType.getTypeName.startsWith("scala.Option<")
+            val writeProp = new WriteProperty(json, ti.concreteType, ctor)
+            Some(new DecodePropertyInfo[JsonReader.ReadObject[_]](ti.name, false, ti.getDefault.isEmpty, ti.index, !isNullable, writeProp))
+          } else None
+        }.toArray
+        val emptyArgs = arguments.count(_.name.isEmpty)
+        if (params.size == writeProps.length + emptyArgs && (!reading || params.size == readProps.length + emptyArgs)) {
+          val defArgs = setupDefaults(params, arguments, json)
+          val converter = new ImmutableDescription[AnyRef](
+            manifest,
+            defArgs,
+            new Settings.Function[Array[AnyRef], AnyRef] {
+              override def apply(args: Array[AnyRef]): AnyRef = ctor.newInstance(args:_*)
+            },
+            writeProps,
+            readProps,
+            !json.omitDefaults,
+            true)
+          json.registerWriter(manifest, converter)
+          //TODO: since nested case classes have their type signatures broken allow encoding,
+          //TODO: but don't allow decoding if some types are erased
+          if (params.size == readProps.length + emptyArgs) {
+            tmp.resolve(converter)
+            json.registerReader(manifest, converter)
+          } else {
+            tmp.release()
+            json.registerReader(manifest, oldReader)
+          }
+          Some(Right(converter))
         } else {
+          tmp.release()
+          json.registerWriter(manifest, oldWriter)
           json.registerReader(manifest, oldReader)
+          None
         }
-        Some(Right(converter))
-      } else {
-        json.registerWriter(manifest, oldWriter)
-        json.registerReader(manifest, oldReader)
-        None
+      } catch {
+        case t: Throwable =>
+          tmp.release()
+          json.registerWriter(manifest, oldWriter)
+          json.registerReader(manifest, oldReader)
+          throw t
       }
     } else None
   }
@@ -489,55 +519,65 @@ object ScalaClassAnalyzer {
       val tmp = new LazyImmutableDescription(json, manifest)
       val oldWriter = json.registerWriter(manifest, tmp)
       val oldReader = json.registerReader(manifest, tmp)
-      val writeProps = arguments.filter(_.name.nonEmpty).flatMap { ti =>
-        raw.getMethods.find(it => it.getName == ti.name && it.getParameterCount == 0).map { m =>
-          Settings.createEncoder(
-            new Reflection.ReadMethod(m, json.lambdaAccessor),
-            ti.name,
-            json,
-            if (ti.isUnknown) null else ti.concreteType)
-        }.orElse(raw.getFields.find(it => it.getName == ti.name).map { f =>
-          Settings.createEncoder(
-            new Reflection.ReadField(f),
-            ti.name,
-            json,
-            if (ti.isUnknown) null else ti.concreteType)
-        })
-      }.toArray
-      val readProps: Array[DecodePropertyInfo[JsonReader.ReadObject[_]]] = arguments.filter(_.name.nonEmpty).flatMap { ti =>
-        if (ti.isUnknown || json.tryFindWriter(ti.concreteType) != null && json.tryFindReader(ti.concreteType) != null) {
-          val isNullable = ti.rawType.getTypeName.startsWith("scala.Option<")
-          val writeProp = new WriteProperty(json, ti.concreteType, factoryMethod)
-          Some(new DecodePropertyInfo[JsonReader.ReadObject[_]](ti.name, false, ti.getDefault.isEmpty, ti.index, !isNullable, writeProp))
-        } else None
-      }.toArray
-      val emptyArgs = arguments.count(_.name.isEmpty)
-      if (params.size == writeProps.length + emptyArgs && (!reading || params.size == readProps.length + emptyArgs)) {
-        val defArgs = setupDefaults(params, arguments, json)
-        val converter = new ImmutableDescription[AnyRef](
-          manifest,
-          defArgs,
-          new Settings.Function[Array[AnyRef], AnyRef] {
-            override def apply(args: Array[AnyRef]): AnyRef = factoryMethod.invoke(companion, args:_*)
-          },
-          writeProps,
-          readProps,
-          !json.omitDefaults,
-          true)
-        tmp.resolved = Some(converter)
-        json.registerWriter(manifest, converter)
-        //TODO: since nested case classes have their type signatures broken allow encoding,
-        //TODO: but don't allow decoding if some types are erased
-        if (params.size == readProps.length + emptyArgs) {
-          json.registerReader(manifest, converter)
+      try {
+        val writeProps = arguments.filter(_.name.nonEmpty).flatMap { ti =>
+          raw.getMethods.find(it => it.getName == ti.name && it.getParameterCount == 0).map { m =>
+            Settings.createEncoder(
+              coercedRead(ti.rawType, new Reflection.ReadMethod(m, json.lambdaAccessor), json),
+              ti.name,
+              json,
+              if (ti.isUnknown) null else ti.concreteType)
+          }.orElse(raw.getFields.find(it => it.getName == ti.name).map { f =>
+            Settings.createEncoder(
+              coercedRead(ti.rawType, new Reflection.ReadField(f), json),
+              ti.name,
+              json,
+              if (ti.isUnknown) null else ti.concreteType)
+          })
+        }.toArray
+        val readProps: Array[DecodePropertyInfo[JsonReader.ReadObject[_]]] = arguments.filter(_.name.nonEmpty).flatMap { ti =>
+          if (ti.isUnknown || json.tryFindWriter(ti.concreteType) != null && json.tryFindReader(ti.concreteType) != null) {
+            val isNullable = ti.rawType.getTypeName.startsWith("scala.Option<")
+            val writeProp = new WriteProperty(json, ti.concreteType, factoryMethod)
+            Some(new DecodePropertyInfo[JsonReader.ReadObject[_]](ti.name, false, ti.getDefault.isEmpty, ti.index, !isNullable, writeProp))
+          } else None
+        }.toArray
+        val emptyArgs = arguments.count(_.name.isEmpty)
+        if (params.size == writeProps.length + emptyArgs && (!reading || params.size == readProps.length + emptyArgs)) {
+          val defArgs = setupDefaults(params, arguments, json)
+          val converter = new ImmutableDescription[AnyRef](
+            manifest,
+            defArgs,
+            new Settings.Function[Array[AnyRef], AnyRef] {
+              override def apply(args: Array[AnyRef]): AnyRef = factoryMethod.invoke(companion, args:_*)
+            },
+            writeProps,
+            readProps,
+            !json.omitDefaults,
+            true)
+          json.registerWriter(manifest, converter)
+          //TODO: since nested case classes have their type signatures broken allow encoding,
+          //TODO: but don't allow decoding if some types are erased
+          if (params.size == readProps.length + emptyArgs) {
+            tmp.resolve(converter)
+            json.registerReader(manifest, converter)
+          } else {
+            tmp.release()
+            json.registerReader(manifest, oldReader)
+          }
+          Some(Right(converter))
         } else {
+          tmp.release()
+          json.registerWriter(manifest, oldWriter)
           json.registerReader(manifest, oldReader)
+          None
         }
-        Some(Right(converter))
-      } else {
-        json.registerWriter(manifest, oldWriter)
-        json.registerReader(manifest, oldReader)
-        None
+      } catch {
+        case t: Throwable =>
+          tmp.release()
+          json.registerWriter(manifest, oldWriter)
+          json.registerReader(manifest, oldReader)
+          throw t
       }
     } else None
   }
@@ -552,45 +592,104 @@ object ScalaClassAnalyzer {
     val tmp = new LazyObjectDescription(json, manifest)
     val oldWriter = json.registerWriter(manifest, tmp)
     val oldReader = json.registerReader(manifest, tmp)
-    val foundWrite = new mutable.LinkedHashMap[String, JsonWriter.WriteObject[_]]
-    val foundRead = new mutable.LinkedHashMap[String, DecodePropertyInfo[JsonReader.BindObject[_]]]
-    val genericMappings = GenericsMapper.create(manifest, raw)
-    val genericsByName = mappingByName(genericMappings)
-    val rawAny = raw.asInstanceOf[Class[AnyRef]]
-    val newInstance = new InstanceFactory[AnyRef] {
-      override def create(): AnyRef = rawAny.newInstance()
-    }
-    var index = 0
-    val rawMethods = raw.getMethods
-    methods.foreach { case (g, _) =>
-      val gName = g.name.toString
-      rawMethods.find(m => m.getParameterCount == 0 && m.getName.equals(gName)).foreach { jm =>
-        Try(TypeAnalysis.convertType(g.typeSignature.resultType, genericsByName)).foreach { t =>
-          if (analyzeMethods(jm, t, raw, json, foundWrite, foundRead, index, genericMappings)) {
-            index += 1
+    try {
+      val foundWrite = new mutable.LinkedHashMap[String, JsonWriter.WriteObject[_]]
+      val foundRead = new mutable.LinkedHashMap[String, DecodePropertyInfo[JsonReader.BindObject[_]]]
+      val genericMappings = GenericsMapper.create(manifest, raw)
+      val genericsByName = mappingByName(genericMappings)
+      val rawAny = raw.asInstanceOf[Class[AnyRef]]
+      val newInstance = new InstanceFactory[AnyRef] {
+        override def create(): AnyRef = rawAny.newInstance()
+      }
+      var index = 0
+      val rawMethods = raw.getMethods
+      methods.foreach { case (g, _) =>
+        val gName = g.name.toString
+        rawMethods.find(m => m.getParameterCount == 0 && m.getName.equals(gName)).foreach { jm =>
+          Try(TypeAnalysis.convertType(g.typeSignature.resultType, genericsByName)).foreach { t =>
+            if (analyzeMethods(jm, t, raw, json, foundWrite, foundRead, index, genericMappings)) {
+              index += 1
+            }
           }
         }
       }
-    }
-    if (foundWrite.size == methods.size && (!reading || foundRead.size == methods.size)) {
-      val writeProps = foundWrite.values.toArray
-      val readProps = foundRead.values.toArray
-      val converter = ObjectFormatDescription.create(rawAny, newInstance, writeProps, readProps, json, true)
-      tmp.resolved = Some(converter)
-      json.registerWriter(manifest, converter)
-      if (foundRead.size == methods.size) {
-        json.registerReader(manifest, converter)
-        json.registerBinder(manifest, converter)
+      if (foundWrite.size == methods.size && (!reading || foundRead.size == methods.size)) {
+        val writeProps = foundWrite.values.toArray
+        val readProps = foundRead.values.toArray
+        val converter = ObjectFormatDescription.create(rawAny, newInstance, writeProps, readProps, json, true)
+        json.registerWriter(manifest, converter)
+        if (foundRead.size == methods.size) {
+          tmp.resolve(converter)
+          json.registerReader(manifest, converter)
+          json.registerBinder(manifest, converter)
+        } else {
+          tmp.release()
+          json.registerReader(manifest, oldReader)
+        }
+        Some(Left(converter))
       } else {
+        tmp.release()
+        json.registerWriter(manifest, oldWriter)
         json.registerReader(manifest, oldReader)
+        None
       }
-      Some(Left(converter))
-    } else {
-      json.registerWriter(manifest, oldWriter)
-      json.registerReader(manifest, oldReader)
-      None
+    } catch {
+      case t: Throwable =>
+        tmp.release()
+        json.registerWriter(manifest, oldWriter)
+        json.registerReader(manifest, oldReader)
+        throw t
     }
   }
+
+  /**
+   * Type defaults used for write-side coercion only: a null bare (non-Option) field
+   * serializes as the type default, but solely in always-write mode — {@code coercedRead}
+   * gates this off under omitDefaults/omitNulls so the encoder can omit the property.
+   * Reads are strict (an explicit null on a bare field is a parse error), so this table no
+   * longer drives deserialization. Types without a natural default (nested classes and
+   * others) have no entry and are never coerced.
+   */
+  private def coercionDefault(t: JavaType): Option[AnyRef] = {
+    def fromClass(c: Class[_]): Option[AnyRef] = c.getName match {
+      case "java.lang.String" => Some("")
+      case "scala.math.BigDecimal" => Some(BigDecimalZero)
+      case "scala.math.BigInt" => Some(BigIntZero)
+      case "java.util.UUID" => Some(UUIDConverter.MIN_UUID)
+      case "scala.collection.immutable.List" => Some(Nil)
+      case "scala.collection.Seq" => Some(Nil) // 2.12
+      case "scala.collection.immutable.Seq" => Some(Nil) // 2.13 default Seq
+      case "scala.collection.immutable.Vector" => Some(Vector.empty)
+      case "scala.collection.immutable.Set" => Some(Set.empty)
+      case "scala.collection.mutable.ArrayBuffer" => Some(scala.collection.mutable.ArrayBuffer.empty)
+      case "scala.collection.immutable.Map" => Some(Map.empty)
+      case "scala.collection.mutable.Map" => Some(scala.collection.mutable.Map.empty)
+      case _ => None
+    }
+    t match {
+      case c: Class[_] => fromClass(c)
+      case pt: ParameterizedType => fromClass(pt.getRawType.asInstanceOf[Class[_]])
+      case _ => None
+    }
+  }
+
+  /**
+   * Wrap a property read function so null values serialize as the type default — but only
+   * in always-write mode. Under omitDefaults/omitNulls the null must pass through untouched
+   * so the encoder omits the property; coercing it would defeat the omission.
+   */
+  private def coercedRead[TIn, TOut](t: JavaType, read: Settings.Function[TIn, TOut], json: DslJson[_]): Settings.Function[TIn, TOut] =
+    if (json.omitDefaults || json.omitNulls) read
+    else coercionDefault(t) match {
+      case Some(default) =>
+        new Settings.Function[TIn, TOut] {
+          override def apply(instance: TIn): TOut = {
+            val value = read.apply(instance)
+            if (value.asInstanceOf[AnyRef] == null) default.asInstanceOf[TOut] else value
+          }
+        }
+      case None => read
+    }
 
   private final class WriteProperty(json: DslJson[_], manifest: JavaType, on: AnyRef) extends JsonReader.ReadObject[Any] {
     private var decoder: Option[JsonReader.ReadObject[Any]] = None
@@ -628,11 +727,12 @@ object ScalaClassAnalyzer {
         case Some(mset) =>
           val concreteType = genericMappings.makeConcrete(actualType, manifest)
           val isUnknown = Generics.isUnknownType(actualType)
+          val isNullable = concreteType.getTypeName.startsWith("scala.Option<")
           if (isUnknown || json.tryFindWriter(concreteType) != null) {
             foundWrite.put(
               name,
               Settings.createEncoder(
-                new Reflection.ReadMethod(mget, json.lambdaAccessor),
+                coercedRead(concreteType, new Reflection.ReadMethod(mget, json.lambdaAccessor), json),
                 name,
                 json,
                 if (isUnknown) null else concreteType))
@@ -646,9 +746,8 @@ object ScalaClassAnalyzer {
                   false,
                   false,
                   index,
-                  !concreteType.getTypeName.startsWith("scala.Option<"),
-                  concreteType).asInstanceOf[DecodePropertyInfo[JsonReader.BindObject[_]]]
-              )
+                  !isNullable,
+                  concreteType).asInstanceOf[DecodePropertyInfo[JsonReader.BindObject[_]]])
             }
             true
           } else {

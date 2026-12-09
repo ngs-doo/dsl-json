@@ -810,6 +810,15 @@ public class DslJson<TContext> implements UnknownSerializer, TypeLookup {
 		return true;
 	}
 
+	/**
+	 * True when a conventionally-loaded (external) Configuration was found and applied for
+	 * the class. Runtime analyzers use this to yield to generated converters, which cover
+	 * the class explicitly, for the lookups they can serve.
+	 */
+	public boolean isExternalConverterApplied(final Class<?> manifest) {
+		return externalConverterAnalyzer.isApplied(manifest);
+	}
+
 	@Nullable
 	public final Object getDefault(@Nullable Type manifest) {
 		if (manifest == null) return null;
@@ -1198,6 +1207,16 @@ public class DslJson<TContext> implements UnknownSerializer, TypeLookup {
 	@Nullable
 	public <T> JsonReader.ReadObject<T> tryFindReader(final Class<T> manifest) {
 		return (JsonReader.ReadObject<T>) tryFindReader((Type) manifest);
+	}
+
+	/**
+	 * True when the regular lookup can serve the class without reflection: a JsonObject
+	 * reader or a conventionally loaded (generated) converter. Used by the TypeTag consumer
+	 * path to skip forced analysis exactly where it would otherwise shadow them.
+	 */
+	boolean canServeWithoutReflection(final Class<?> raw) {
+		if (JsonObject.class.isAssignableFrom(raw)) return true;
+		return externalConverterAnalyzer.tryFindConverter(raw, this);
 	}
 
 	/**

@@ -19,6 +19,8 @@ class ConfigureScala extends Configuration {
     json.registerReaderFactory(ScalaClassAnalyzer.Reader)
     json.registerWriterFactory(ScalaClassAnalyzer.Writer)
     json.registerBinderFactory(ScalaClassAnalyzer.Binder)
+    json.registerReaderFactory(ScalaArrayAnalyzer.Reader)
+    json.registerWriterFactory(ArrayAnalyzer.WRITER)
     json.registerReader(classOf[BigDecimal], new ReadObject[BigDecimal] {
       override def read(reader: JsonReader[_]): BigDecimal = {
         BigDecimal(NumberConverter.deserializeDecimal(reader))
