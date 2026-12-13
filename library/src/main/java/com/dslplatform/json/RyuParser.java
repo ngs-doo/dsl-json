@@ -107,18 +107,175 @@ final class RyuParser {
 	}
 
 	double parseDouble(final JsonReader reader, final byte[] buf, final int start, final int end) throws ParsingException {
+		final double fast = tryFastDouble(buf, start, end);
+		if (!Double.isNaN(fast)) return fast;
 		return toDouble(scan(reader, buf, start, end));
 	}
 
+	private double tryFastDouble(final byte[] buf, final int start, final int end) {
+		if (end - start > 18) return Double.NaN;
+		int i = start;
+		final boolean neg = buf[i] == '-';
+		if (neg) i++;
+		if (i == end) return Double.NaN;
+		long m = 0;
+		int digits = 0;
+		int fracCount = 0;
+		if (i < end) {
+			final int c = buf[i];
+			if (c >= '0' && c <= '9') {
+				if (c == '0' && i + 1 < end && buf[i + 1] >= '0' && buf[i + 1] <= '9') return Double.NaN;
+				m = c - '0';
+				digits = 1;
+				i++;
+				for (; i < end; i++) {
+					final int d = buf[i];
+					if (d < '0' || d > '9') break;
+					m = m * 10 + (d - '0');
+				}
+			}
+		}
+		if (digits == 0 && i < end && buf[i] == '.') return Double.NaN;   // ".5": the scan rejects it - defer
+		if (i < end && buf[i] == '.') {
+			i++;
+			if (i == end) return Double.NaN;
+			for (; i < end; i++) {
+				final int c = buf[i];
+				if (c < '0' || c > '9') break;
+				m = m * 10 + (c - '0');
+				fracCount++;
+			}
+		}
+		int expPart = 0;
+		if (i < end && (buf[i] == 'e' || buf[i] == 'E')) {
+			i++;
+			boolean expNeg = false;
+			if (i < end && (buf[i] == '-' || buf[i] == '+')) { expNeg = buf[i] == '-'; i++; }
+			final int expStart = i;
+			boolean saturated = false;
+			for (; i < end; i++) {
+				final int c = buf[i];
+				if (c < '0' || c > '9') break;
+				if (!saturated) {
+					expPart = expPart * 10 + (c - '0');
+					if (expPart > 10000) {
+						expPart = 10000;
+						saturated = true;
+					}
+				}
+			}
+			if (i == expStart) return Double.NaN;
+			if (expNeg) expPart = -expPart;
+		}
+		for (; i < end; i++) {
+			if (!isWs(buf[i])) return Double.NaN;
+		}
+		if (digits == 0) return Double.NaN;
+		final int net = expPart - fracCount;   // value = m * 10^net
+		// Single-op shortcut: |net| <= 22 keeps both powers of ten exact in a double, and an exact
+		// mantissa means that one IEEE op rounds the exact value once.
+		if (net >= -22 && net <= 22 && (long) (double) m == m) {
+			final double scaled = net > 0 ? (double) m * POW_10[net - 1] : net < 0 ? (double) m / POW_10[-net - 1] : (double) m;
+			return neg ? -scaled : scaled;
+		}
+		final Parsed p = parsed;
+		p.mLong = m;
+		p.bigWords = 0;
+		p.exp = net;
+		p.negative = neg;
+		return toDouble(p);
+	}
+
+	private float tryFastFloat(final byte[] buf, final int start, final int end) {
+		if (end - start > 18) return Float.NaN;
+		int i = start;
+		final boolean neg = buf[i] == '-';
+		if (neg) i++;
+		if (i == end) return Float.NaN;
+		long m = 0;
+		int digits = 0;
+		int fracCount = 0;
+		if (i < end) {
+			final int c = buf[i];
+			if (c >= '0' && c <= '9') {
+				if (c == '0' && i + 1 < end && buf[i + 1] >= '0' && buf[i + 1] <= '9') return Float.NaN;
+				m = c - '0';
+				digits = 1;
+				i++;
+				for (; i < end; i++) {
+					final int d = buf[i];
+					if (d < '0' || d > '9') break;
+					m = m * 10 + (d - '0');
+				}
+			}
+		}
+		if (digits == 0 && i < end && buf[i] == '.') return Float.NaN;   // ".5": the scan rejects it - defer
+		if (i < end && buf[i] == '.') {
+			i++;
+			if (i == end) return Float.NaN;
+			for (; i < end; i++) {
+				final int c = buf[i];
+				if (c < '0' || c > '9') break;
+				m = m * 10 + (c - '0');
+				fracCount++;
+			}
+		}
+		int expPart = 0;
+		if (i < end && (buf[i] == 'e' || buf[i] == 'E')) {
+			i++;
+			boolean expNeg = false;
+			if (i < end && (buf[i] == '-' || buf[i] == '+')) { expNeg = buf[i] == '-'; i++; }
+			final int expStart = i;
+			boolean saturated = false;
+			for (; i < end; i++) {
+				final int c = buf[i];
+				if (c < '0' || c > '9') break;
+				if (!saturated) {
+					expPart = expPart * 10 + (c - '0');
+					if (expPart > 10000) {
+						expPart = 10000;
+						saturated = true;
+					}
+				}
+			}
+			if (i == expStart) return Float.NaN;
+			if (expNeg) expPart = -expPart;
+		}
+		for (; i < end; i++) {
+			if (!isWs(buf[i])) return Float.NaN;
+		}
+		if (digits == 0) return Float.NaN;
+		final int net = expPart - fracCount;   // value = m * 10^net
+		// Single-op shortcut, float-tight: M < 2^24 is exact in a float and |net| <= 10 keeps the power
+		// of ten exact, so this one op rounds the exact value once - provably the toFloat() result.
+		if (net >= -10 && net <= 10 && m < (1L << 24)) {
+			final float f = (float) m;
+			final float scaled = net > 0 ? f * POW_10F[net - 1] : net < 0 ? f / POW_10F[-net - 1] : f;
+			return neg ? -scaled : scaled;
+		}
+		final Parsed p = parsed;
+		p.mLong = m;
+		p.bigWords = 0;
+		p.exp = net;
+		p.negative = neg;
+		return toFloat(p);
+	}
+
 	float parseFloat(final JsonReader reader, final byte[] buf, final int start, final int end) throws ParsingException {
+		final float fast = tryFastFloat(buf, start, end);
+		if (!Float.isNaN(fast)) return fast;
 		return toFloat(scan(reader, buf, start, end));
 	}
 
 	double parseQuotedDouble(final JsonReader reader, final byte[] buf, final int start, final int end) throws ParsingException {
+		final double fast = tryFastDouble(buf, start + 1, end - 1);
+		if (!Double.isNaN(fast)) return fast;
 		return toDouble(scan(reader, buf, start + 1, end - 1, start, end));
 	}
 
 	float parseQuotedFloat(final JsonReader reader, final byte[] buf, final int start, final int end) throws ParsingException {
+		final float fast = tryFastFloat(buf, start + 1, end - 1);
+		if (!Float.isNaN(fast)) return fast;
 		return toFloat(scan(reader, buf, start + 1, end - 1, start, end));
 	}
 
@@ -328,7 +485,12 @@ final class RyuParser {
 		final int T = subnormal ? E + 1074 : E + 52 - e;
 
 		// ---- R = V / ulp = M * 5^E * 2^T = A / D, round to nearest (ties to even) ----
-		long q = fastDivide(p, s, T, aExp, bExp);
+		// With no decimal exponent the divisor slowDivide would build is 5^0 << (-T), a plain power of
+		// two: the division is then a shift and the remainder just the shifted-out low bits, so a
+		// two-word mantissa never needs the pow5 table, a bignum multiply or the correction loop.
+		long q = E == 0 && nM == 2 && T < 0 && T > -64
+				? pow2DivRound(s, -T)
+				: fastDivide(p, s, T, aExp, bExp);
 		if (q < 0) q = slowDivide(s, nM, T, aExp, bExp, subnormal ? 52 : 53);
 
 		long bits;
@@ -450,8 +612,12 @@ final class RyuParser {
 		if (p.mLong > Long.MAX_VALUE / pow5a) return -1;
 		final long N = p.mLong * pow5a;
 		if (T >= 0) {
-			if (T >= 63 || N > Long.MAX_VALUE >> T) return -1;
-			return divRound(N << T, POW5_LONG[bExp]);
+			if (T >= 63) return -1;
+			final long pow5b = POW5_LONG[bExp];
+			if (N <= Long.MAX_VALUE >> T) return divRound(N << T, pow5b);
+			// N * 2^T has outgrown one word, but the divisor still has not and the quotient is still
+			// bounded by 2^maxBits, so a two-word divide settles it without the bignum path.
+			return divRoundWide(N, T, pow5b);
 		}
 		final int sh = -T;
 		final long pow5b = POW5_LONG[bExp];
@@ -495,6 +661,62 @@ final class RyuParser {
 		final long half = D >>> 1;
 		if (rem > half || (rem == half && (D & 1) == 0 && (q & 1) == 1)) return q + 1;
 		return q;
+	}
+
+	private static long pow2DivRound(final long[] s, final int shift) {
+		final long q = (s[0] >>> shift) | (s[1] << (64 - shift));
+		final long rem = s[0] & ((1L << shift) - 1);
+		final long half = 1L << (shift - 1);
+		if (rem > half || (rem == half && (q & 1) == 1)) return q + 1;
+		return q;
+	}
+
+	private static long divRoundWide(final long N, final int shift, final long D) {
+		final long aLo = N << shift;
+		final long aHi = N >>> (64 - shift);
+		// A as a double. aHi == 0 means A landed in [2^63, 2^64), where aLo reads as negative but is
+		// still the unsigned low word. aHi < 2^53 always: A < 2^53 * D and D < 2^63.
+		final double alo = ((double) (aLo >>> 1) + ((aLo & 1L) != 0 ? 0.5 : 0.0)) * 2.0;
+		final double qd = aHi == 0 ? alo / (double) D : (Math.scalb((double) aHi, 64) + alo) / (double) D;
+		long q = (long) qd;
+		if (q < 0) q = 0;
+		if (q > (1L << 53)) q = 1L << 53;
+		// The estimate carries ~2^-52 relative error, so q starts within a few of floor(A / D).
+		int guard = 0;
+		while (q > 0 && cmpMulWide(D, q, aHi, aLo) > 0) {
+			if (++guard > 64) return -1;
+			q--;
+		}
+		while (cmpMulWide(D, q + 1, aHi, aLo) <= 0) {
+			if (++guard > 64) return -1;
+			q++;
+		}
+		// R = A - D*q is below D, hence below 2^63, so its low word is the whole remainder
+		final long dLo = D & 0xFFFFFFFFL;
+		final long qLo = q & 0xFFFFFFFFL;
+		final long ll = dLo * qLo;
+		final long mid = (ll >>> 32) + (dLo * (q >>> 32) & 0xFFFFFFFFL) + ((D >>> 32) * qLo & 0xFFFFFFFFL);
+		final long R = aLo - ((mid << 32) | (ll & 0xFFFFFFFFL));
+		final long half = D >>> 1;
+		if (R > half || (R == half && (D & 1) == 0 && (q & 1) == 1)) return q + 1;
+		return q;
+	}
+
+	/** Compares D*q against the 128-bit (aHi, aLo). Both sides stay under 2^128, and the high words
+	 *  stay under 2^53, so the signed compare on them and the unsigned one on the low word suffice. */
+	private static int cmpMulWide(final long D, final long q, final long aHi, final long aLo) {
+		final long dLo = D & 0xFFFFFFFFL;
+		final long dHi = D >>> 32;
+		final long qLo = q & 0xFFFFFFFFL;
+		final long qHi = q >>> 32;
+		final long ll = dLo * qLo;
+		final long lh = dLo * qHi;
+		final long hl = dHi * qLo;
+		final long mid = (ll >>> 32) + (lh & 0xFFFFFFFFL) + (hl & 0xFFFFFFFFL);
+		final long pHi = (dHi * qHi) + (lh >>> 32) + (hl >>> 32) + (mid >>> 32);
+		final long pLo = (mid << 32) | (ll & 0xFFFFFFFFL);
+		if (pHi != aHi) return pHi > aHi ? 1 : -1;
+		return Long.compareUnsigned(pLo, aLo);
 	}
 
 	/**

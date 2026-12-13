@@ -479,6 +479,18 @@ public final class JsonReader<TContext> {
 		return tokenStart;
 	}
 
+	/**
+	 * Post-state matches {@link #scanNumber()}; the caller must have consumed the token's
+	 * first byte already (e.g. via getNextToken()) and stay within {@link #length()}.
+	 */
+	public final void advance(final int size) {
+		tokenStart = currentIndex - 1;
+		currentIndex += size;
+		if (currentIndex < length) {
+			last = buffer[currentIndex];
+		}
+	}
+
 	final char[] prepareBuffer(final int start, final int len) throws ParsingException {
 		if (len > maxNumberDigits) {
 			throw newParseErrorWith("Too many digits detected in number", len, "", "Too many digits detected in number", len, "");

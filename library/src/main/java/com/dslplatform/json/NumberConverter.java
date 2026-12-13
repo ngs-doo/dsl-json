@@ -20,18 +20,9 @@ public abstract class NumberConverter {
 
 	private final static int[] DIGITS = new int[1000];
 
-	private static int digit2(final byte[] buf, final int i) {
-		final int x = (buf[i] & 0xFF) | ((buf[i + 1] & 0xFF) << 8);
-		final int d;
-		if ((((x & 0xF0F0) - 0x3030) | (((d = x & 0x0F0F) + 0x0606) & 0xF0F0)) != 0) {
-			return -1;
-		}
-		return (d & 0xF) * 10 + (d >> 8);
-	}
 
 	private static final byte[] EMPTY_ARRAY = new byte[]{'[', ']'};
 
-	/** Number of decimal digits of v, for v >= 1. */
 	static int decimalLength(final long v) {
 		if (v >= 1000000000000000000L) return 19;
 		if (v >= 100000000000000000L) return 18;
@@ -53,11 +44,6 @@ public abstract class NumberConverter {
 		if (v >= 10L) return 2;
 		return 1;
 	}
-
-	private static final int INT_MAX_DIV_100 = Integer.MAX_VALUE / 100;
-	private static final int INT_MIN_DIV_100 = Integer.MIN_VALUE / 100;
-	private static final long LONG_MAX_DIV_100 = Long.MAX_VALUE / 100;
-	private static final long LONG_MIN_DIV_100 = Long.MIN_VALUE / 100;
 
 	public static final JsonReader.ReadObject<Double> DOUBLE_READER = new JsonReader.ReadObject<Double>() {
 		@Nullable
@@ -360,19 +346,13 @@ public abstract class NumberConverter {
 		}
 		reader.scanSimpleQuote();
 		if (len == 0) numberException(reader, start - 1, end + 1, "Digit not found");
-		final byte ch = buf[start];
-		if (ch == '-') {
-			if (len == 1) numberException(reader, start - 1, end + 1, "Digit not found");
-			if (len > 2 && buf[start + 1] == '0' && buf[start + 2] >= '0' && buf[start + 2] <= '9') {
-				numberException(reader, start - 1, end + 1, "Leading zero is not allowed");
-			}
-			return parseNegativeDecimal(buf, reader, start, end);
-		} else {
-			if (len > 1 && ch == '0' && buf[start + 1] >= '0' && buf[start + 1] <= '9') {
-				numberException(reader, start - 1, end + 1, "Leading zero is not allowed");
-			}
-			return parsePositiveDecimal(buf, reader, start, end);
+		final boolean neg = buf[start] == '-';
+		final int ds = neg ? start + 1 : start;
+		if (neg && len == 1) numberException(reader, start - 1, end + 1, "Digit not found");
+		if (len > (neg ? 2 : 1) && buf[ds] == '0' && buf[ds + 1] >= '0' && buf[ds + 1] <= '9') {
+			numberException(reader, start - 1, end + 1, "Leading zero is not allowed");
 		}
+		return parseDecimal(buf, reader, start, end);
 	}
 
 	private static BigDecimal parseQuotedDecimalGeneric(final JsonReader reader) throws IOException {
@@ -721,19 +701,17 @@ public abstract class NumberConverter {
 	public static short deserializeShort(final JsonReader reader) throws IOException {
 		if (reader.last() == '"') {
 			final int start = reader.scanSimpleQuote();
-			return parseQuotedShort(reader.buffer, reader, start);
+			final int value = parseQuotedInt(reader.buffer, reader, start);
+			if (value < Short.MIN_VALUE || value > Short.MAX_VALUE) {
+				throw reader.newParseErrorAt("Short overflow detected", reader.getCurrentIndex() - start + 1);
+			}
+			return (short) value;
 		}
-		final int start = reader.scanNumber();
-		final int end = reader.getCurrentIndex();
-		final byte[] buf = reader.buffer;
-		final byte ch = buf[start];
-		final int value = ch == '-'
-				? parseNegativeInt(buf, reader, start, end)
-				: parsePositiveInt(buf, reader, start, end, 0);
+		final int value = deserializeInt(reader);
 		if (value < Short.MIN_VALUE || value > Short.MAX_VALUE) {
 			throw reader.newParseErrorAt("Short overflow detected", reader.getCurrentIndex());
 		}
-		return (short)value;
+		return (short) value;
 	}
 
 	public static int deserializeInt(final JsonReader reader) throws IOException {
@@ -741,56 +719,84 @@ public abstract class NumberConverter {
 			final int start = reader.scanSimpleQuote();
 			return parseQuotedInt(reader.buffer, reader, start);
 		}
-		final int start = reader.scanNumber();
-		final int end = reader.getCurrentIndex();
 		final byte[] buf = reader.buffer;
-		final byte ch = buf[start];
-		if (ch == '-') {
-			if (end > start + 2 && buf[start + 1] == '0' && buf[start + 2] >= '0' && buf[start + 2] <= '9') {
-				numberException(reader, start, end, "Leading zero is not allowed");
-			}
-			return parseNegativeInt(buf, reader, start, end);
+		final int len = reader.length();
+		final byte first = reader.last();
+		final int entry = reader.getCurrentIndex();
+		final int start = entry - 1;                  // scanNumber() convention: tokenStart = the already-consumed first byte
+		final int firstDigit;
+		int i;
+		boolean neg = false;
+		long v = 0;
+		int digits = 0;
+		if (first == '-') {
+			neg = true;
+			firstDigit = entry;
+			i = entry;
+		} else if (first >= '0' && first <= '9') {
+			firstDigit = start;
+			v = first - '0';
+			digits = 1;
+			i = entry;
 		} else {
-			if (ch == '0' && end > start + 1 && buf[start + 1] >= '0' && buf[start + 1] <= '9') {
-				numberException(reader, start, end, "Leading zero is not allowed");
-			}
-			return parsePositiveInt(buf, reader, start, end, 0);
+			firstDigit = start;
+			i = start;
 		}
+		for (; i < len; i++) {
+			final int b = buf[i];
+			if (b < '0' || b > '9') break;
+			v = (v << 3) + (v << 1) + (b - '0');
+			digits++;
+		}
+		int end = i;
+		if (i < len) {
+			int j = i;
+			while (j < len && buf[j] != ',' && buf[j] != '}' && buf[j] != ']') j++;
+			end = j;
+		}
+		reader.advance(end - entry);
+		if (firstDigit + 1 < end && buf[firstDigit] == '0' && buf[firstDigit + 1] >= '0' && buf[firstDigit + 1] <= '9') {
+			numberException(reader, start, end, "Leading zero is not allowed");
+		}
+		if (i < end && !(i > firstDigit && reader.allWhitespace(i, end))) {
+			if (i == end - 1 && buf[i] == '.') numberException(reader, start, end, "Number ends with a dot");
+			final BigDecimal g = parseBigDecimalGeneric(reader.prepareBuffer(start, end - start), end - start, reader, false);
+			if (g.scale() > 0) numberException(reader, start, end, "Expecting int but found decimal value", g);
+			return g.intValue();
+		}
+		if (digits == 0) numberException(reader, start, end, "Digit not found");
+		if (digits > 10 || (neg ? v > 2147483648L : v > 2147483647L)) numberException(reader, start, end, "Integer overflow detected");
+		return neg ? (int) -v : (int) v;
 	}
 
 	private static int parseQuotedInt(final byte[] buf, final JsonReader reader, final int start) throws IOException {
 		final int end = reader.getCurrentIndex() - 1;
 		checkMaxNumberDigits(reader, start, end);
 		if (end == start) numberException(reader, start - 1, end + 1, "Digit not found");
-		final byte ch = buf[start];
-		if (ch == '-') {
-			if (end == start + 1) numberException(reader, start - 1, end + 1, "Digit not found");
-			if (end > start + 2 && buf[start + 1] == '0' && buf[start + 2] >= '0' && buf[start + 2] <= '9') {
-				numberException(reader, start - 1, end + 1, "Leading zero is not allowed");
-			}
-			int value = 0;
-			for (int i = start + 1; i < end; i++) {
-				final int ind = buf[i] - 48;
-				if (ind < 0 || ind > 9) return parseIntGeneric(reader, start, end);
-				value = (value << 3) + (value << 1) - ind;
-				if (value > 0) numberException(reader, start - 1, end + 1, "Integer overflow detected");
-			}
-			return value;
-		} else {
-			if (ch == '0' && end > start + 1 && buf[start + 1] >= '0' && buf[start + 1] <= '9') {
-				numberException(reader, start - 1, end + 1, "Leading zero is not allowed");
-			}
-			int value = 0;
-			for (int i = start; i < end; i++) {
-				final int ind = buf[i] - 48;
-				if (ind < 0 || ind > 9) return parseIntGeneric(reader, start, end);
-				value = (value << 3) + (value << 1) + ind;
-				if (value < 0) numberException(reader, start - 1, end + 1, "Integer overflow detected");
-			}
-			return value;
+		int i = start;
+		boolean neg = false;
+		if (buf[i] == '-') {
+			neg = true;
+			i++;
+			if (i == end) numberException(reader, start - 1, end + 1, "Digit not found");
 		}
+		final int firstDigit = i;
+		if (buf[firstDigit] == '0' && firstDigit + 1 < end && buf[firstDigit + 1] >= '0' && buf[firstDigit + 1] <= '9') {
+			numberException(reader, start - 1, end + 1, "Leading zero is not allowed");
+		}
+		long v = 0;
+		int digits = 0;
+		while (i < end) {
+			final int b = buf[i];
+			if (b < '0' || b > '9') return parseIntGeneric(reader, start, end);
+			v = (v << 3) + (v << 1) + (b - '0');
+			i++;
+			digits++;
+		}
+		if (digits > 10 || (neg ? v > 2147483648L : v > 2147483647L)) numberException(reader, start - 1, end + 1, "Integer overflow detected");
+		return neg ? (int) -v : (int) v;
 	}
-
+	
 	private static int parseIntGeneric(final JsonReader reader, final int start, final int end) throws IOException {
 		final int len = end - start;
 		try {
@@ -800,47 +806,51 @@ public abstract class NumberConverter {
 		}
 	}
 
-	private static short parseQuotedShort(final byte[] buf, final JsonReader reader, final int start) throws IOException {
-		final int value = parseQuotedInt(buf, reader, start);
-		if (value < Short.MIN_VALUE || value > Short.MAX_VALUE) {
-			throw reader.newParseErrorAt("Short overflow detected", reader.getCurrentIndex() - start + 1);
-		}
-		return (short) value;
-	}
-
 	private static long parseQuotedLong(final byte[] buf, final JsonReader reader, final int start) throws IOException {
 		final int end = reader.getCurrentIndex() - 1;
 		checkMaxNumberDigits(reader, start, end);
 		if (end == start) numberException(reader, start - 1, end + 1, "Digit not found");
-		final byte ch = buf[start];
-		if (ch == '-') {
-			if (end == start + 1) numberException(reader, start - 1, end + 1, "Digit not found");
-			if (end > start + 2 && buf[start + 1] == '0' && buf[start + 2] >= '0' && buf[start + 2] <= '9') {
-				numberException(reader, start - 1, end + 1, "Leading zero is not allowed");
-			}
-			long value = 0;
-			for (int i = start + 1; i < end; i++) {
-				final int ind = buf[i] - 48;
-				if (ind < 0 || ind > 9) return parseQuotedLongGeneric(reader, start, end);
-				value = (value << 3) + (value << 1) - ind;
-				if (value > 0) numberException(reader, start - 1, end + 1, "Long overflow detected");
-			}
-			return value;
-		} else {
-			if (ch == '0' && end > start + 1 && buf[start + 1] >= '0' && buf[start + 1] <= '9') {
-				numberException(reader, start - 1, end + 1, "Leading zero is not allowed");
-			}
-			long value = 0;
-			for (int i = start; i < end; i++) {
-				final int ind = buf[i] - 48;
-				if (ind < 0 || ind > 9) return parseQuotedLongGeneric(reader, start, end);
-				value = (value << 3) + (value << 1) + ind;
-				if (value < 0) numberException(reader, start - 1, end + 1, "Long overflow detected");
-			}
-			return value;
+		int i = start;
+		boolean neg = false;
+		if (buf[i] == '-') {
+			neg = true;
+			i++;
+			if (i == end) numberException(reader, start - 1, end + 1, "Digit not found");
 		}
+		final int firstDigit = i;
+		if (buf[firstDigit] == '0' && firstDigit + 1 < end && buf[firstDigit + 1] >= '0' && buf[firstDigit + 1] <= '9') {
+			numberException(reader, start - 1, end + 1, "Leading zero is not allowed");
+		}
+		long v = 0;
+		int digits = 0;
+		while (i < end) {
+			final int b = buf[i];
+			if (b < '0' || b > '9') return parseQuotedLongGeneric(reader, start, end);
+			final int d = b - '0';
+			if (digits < 18) {
+				v = neg ? (v << 3) + (v << 1) - d : (v << 3) + (v << 1) + d;
+				digits++;
+				i++;
+			} else if (digits == 18) {
+				if (neg) {
+					final long v19 = (v << 3) + (v << 1) - d;
+					if (v19 > 0) numberException(reader, start - 1, end + 1, "Long overflow detected");
+					v = v19;
+				} else {
+					if (v > 922337203685477580L || (v == 922337203685477580L && d > 7)) {
+						numberException(reader, start - 1, end + 1, "Long overflow detected");
+					}
+					v = (v << 3) + (v << 1) + d;
+				}
+				digits = 19;
+				i++;
+			} else {
+				numberException(reader, start - 1, end + 1, "Long overflow detected");
+			}
+		}
+		return v;
 	}
-
+	
 	private static long parseQuotedLongGeneric(final JsonReader reader, final int start, final int end) throws IOException {
 		final int len = end - start;
 		try {
@@ -850,59 +860,23 @@ public abstract class NumberConverter {
 		}
 	}
 
-	private static int parsePositiveInt(final byte[] buf, final JsonReader reader, final int start, final int end, final int offset) throws IOException {
-		int value = 0;
-		int i = start + offset;
-		if (i == end) numberException(reader, start, end, "Digit not found");
-		while (i + 1 < end && value < INT_MAX_DIV_100) {
-			final int d = digit2(buf, i);
-			if (d == -1) break;
-			value = value * 100 + d;
-			i += 2;
-		}
+	private static int parseExp(final byte[] buf, final JsonReader reader, final int ref, final int ds, final int end, final boolean neg) throws IOException {
+		long value = 0;
+		int i = ds;
+		if (i == end) numberException(reader, ref, end, "Digit not found");
 		for (; i < end; i++) {
 			final int ind = buf[i] - 48;
 			if (ind < 0 || ind > 9) {
-				if (i > start + offset && reader.allWhitespace(i, end)) return value;
-				else if (i == end - 1 && buf[i] == '.') numberException(reader, start, end, "Number ends with a dot");
-				final BigDecimal v = parseBigDecimalGeneric(reader.prepareBuffer(start, end - start), end - start, reader, false);
-				if (v.scale() > 0) numberException(reader, start, end, "Expecting int but found decimal value", v);
+				if (i > ds && reader.allWhitespace(i, end)) return neg ? -(int)value : (int)value;
+				else if (i == end - 1 && buf[i] == '.') numberException(reader, ref, end, "Number ends with a dot");
+				final BigDecimal v = parseBigDecimalGeneric(reader.prepareBuffer(ref, end - ref), end - ref, reader, false);
+				if (v.scale() > 0) numberException(reader, ref, end, "Expecting int but found decimal value", v);
 				return v.intValue();
-
 			}
 			value = (value << 3) + (value << 1) + ind;
-			if (value < 0) {
-				numberException(reader, start, end, "Integer overflow detected");
-			}
 		}
-		return value;
-	}
-
-	private static int parseNegativeInt(final byte[] buf, final JsonReader reader, final int start, final int end) throws IOException {
-		int value = 0;
-		int i = start + 1;
-		if (i == end) numberException(reader, start, end, "Digit not found");
-		while (i + 1 < end && value > INT_MIN_DIV_100) {
-			final int d = digit2(buf, i);
-			if (d == -1) break;
-			value = value * 100 - d;
-			i += 2;
-		}
-		for (; i < end; i++) {
-			final int ind = buf[i] - 48;
-			if (ind < 0 || ind > 9) {
-				if (i > start + 1 && reader.allWhitespace(i, end)) return value;
-				else if (i == end - 1 && buf[i] == '.') numberException(reader, start, end, "Number ends with a dot");
-				final BigDecimal v = parseBigDecimalGeneric(reader.prepareBuffer(start, end - start), end - start, reader, false);
-				if (v.scale() > 0) numberException(reader, start, end, "Expecting int but found decimal value", v);
-				return v.intValue();
-			}
-			value = (value << 3) + (value << 1) - ind;
-			if (value > 0) {
-				numberException(reader, start, end, "Integer overflow detected");
-			}
-		}
-		return value;
+		if (value > Integer.MAX_VALUE) numberException(reader, ref, end, "Integer overflow detected");
+		return neg ? -(int)value : (int)value;
 	}
 
 	@SuppressWarnings("unchecked")
@@ -1175,77 +1149,84 @@ public abstract class NumberConverter {
 			final int start = reader.scanSimpleQuote();
 			return parseQuotedLong(reader.buffer, reader, start);
 		}
-		final int start = reader.scanNumber();
-		final int end = reader.getCurrentIndex();
+		// Sign-folded so Long.MIN_VALUE fits exactly - its magnitude does not fit a long.
 		final byte[] buf = reader.buffer;
-		final byte ch = buf[start];
-		int i = start;
-		long value = 0;
-		if (ch == '-') {
-			i = start + 1;
-			if (i == end) numberException(reader, start, end, "Digit not found");
-			final boolean leadingZero = buf[i] == 48;
-			while (i + 1 < end && value > LONG_MIN_DIV_100) {
-				final int d = digit2(buf, i);
-				if (d == -1) break;
-				value = value * 100 - d;
-				i += 2;
-			}
-			for (; i < end; i++) {
-				final int ind = buf[i] - 48;
-				if (ind < 0 || ind > 9) {
-					if (leadingZero && i > start + 2) {
-						numberException(reader, start, end, "Leading zero is not allowed");
-					}
-					if (i > start + 1 && reader.allWhitespace(i, end)) return value;
-					return parseLongGeneric(reader, start, end);
-				}
-				value = (value << 3) + (value << 1) - ind;
-				if (value > 0) {
-					numberException(reader, start, end, "Long overflow detected");
-				}
-			}
-			if (leadingZero && i > start + 2) {
-				numberException(reader, start, end, "Leading zero is not allowed");
-			}
-			return value;
+		final int len = reader.length();
+		final byte b = reader.last();
+		final int entry = reader.getCurrentIndex();
+		final int start = entry - 1;                  // scanNumber() convention: tokenStart = the already-consumed first byte
+		int i;
+		boolean neg = false;
+		long v = 0;
+		int digits = 0;
+		final int firstDigit;
+		if (b == '-') {
+			neg = true;
+			firstDigit = entry;
+			i = entry;
+		} else if (b >= '0' && b <= '9') {
+			firstDigit = start;
+			v = b - '0';
+			digits = 1;
+			i = entry;
+		} else {
+			firstDigit = start;
+			i = start;
 		}
-		if (i == end) numberException(reader, start, end, "Digit not found");
-		final boolean leadingZero = buf[i] == 48;
-		while (i + 1 < end && value < LONG_MAX_DIV_100) {
-			final int d = digit2(buf, i);
-			if (d == -1) break;
-			value = value * 100 + d;
-			i += 2;
-		}
-		for (; i < end; i++) {
-			final int ind = buf[i] - 48;
-			if (ind < 0 || ind > 9) {
-				if (leadingZero && i > start + 1) {
-					numberException(reader, start, end, "Leading zero is not allowed");
-				}
-				if (ch == '+' && i > start + 1 && reader.allWhitespace(i, end)) return value;
-				else if (ch != '+' && i > start && reader.allWhitespace(i, end)) return value;
-				return parseLongGeneric(reader, start, end);
+		if (neg) {
+			while (i < len && digits < 18) {
+				final int d = buf[i];
+				if (d < '0' || d > '9') break;
+				v = (v << 3) + (v << 1) - (d - '0');
+				i++;
+				digits++;
 			}
-			value = (value << 3) + (value << 1) + ind;
-			if (value < 0) {
-				numberException(reader, start, end, "Long overflow detected");
+		} else {
+			while (i < len && digits < 18) {
+				final int d = buf[i];
+				if (d < '0' || d > '9') break;
+				v = (v << 3) + (v << 1) + (d - '0');
+				i++;
+				digits++;
 			}
 		}
-		if (leadingZero && i > start + 1) {
-			numberException(reader, start, end, "Leading zero is not allowed");
+		boolean overflow = false;
+		if (digits == 18 && i < len && buf[i] >= '0' && buf[i] <= '9') {
+			final int d = buf[i] - '0';
+			if (neg) {
+				final long v19 = (v << 3) + (v << 1) - d;
+				if (v19 > 0) overflow = true;         // wrapped to positive => true value < Long.MIN_VALUE
+				else v = v19;
+			} else {
+				if (v > 922337203685477580L || (v == 922337203685477580L && d > 7)) overflow = true;
+				else v = (v << 3) + (v << 1) + d;
+			}
+			if (!overflow) {
+				digits = 19;
+				i++;
+				if (i < len && buf[i] >= '0' && buf[i] <= '9') overflow = true;
+			}
 		}
-		return value;
-	}
-
-	private static long parseLongGeneric(final JsonReader reader, final int start, final int end) throws IOException {
-		final int len = end - start;
-		final char[] buf = reader.prepareBuffer(start, len);
-		if (len > 0 && buf[len - 1] == '.') numberException(reader, start, end, "Number ends with a dot");
-		final BigDecimal v = parseBigDecimalGeneric(buf, len, reader, false);
-		if (v.scale() > 0) numberException(reader, start, end, "Expecting long, but found decimal value ", v);
-		return v.longValue();
+		int j = i;
+		int end = i;
+		if (i < len) {
+			while (j < len && buf[j] != ',' && buf[j] != '}' && buf[j] != ']') j++;
+			end = j;
+		}
+		reader.advance(end - entry);
+		if (!overflow && i < end) {
+			if (buf[firstDigit] == '0' && i > firstDigit + 1) numberException(reader, start, end, "Leading zero is not allowed");
+			if (i <= firstDigit || !reader.allWhitespace(i, end)) {
+				if (buf[end - 1] == '.') numberException(reader, start, end, "Number ends with a dot");
+				final BigDecimal g = parseBigDecimalGeneric(reader.prepareBuffer(start, end - start), end - start, reader, false);
+				if (g.scale() > 0) numberException(reader, start, end, "Expecting long, but found decimal value ", g);
+				return g.longValue();
+			}
+		}
+		if (digits == 0) numberException(reader, start, end, "Digit not found");
+		if (overflow) numberException(reader, start, end, "Long overflow detected");
+		if (digits > 1 && buf[firstDigit] == '0') numberException(reader, start, end, "Leading zero is not allowed");
+		return v;
 	}
 
 	@SuppressWarnings("unchecked")
@@ -1292,146 +1273,72 @@ public abstract class NumberConverter {
 		if (len > 18) {
 			return parseBigDecimalGeneric(reader.prepareBuffer(start, len), len, reader, false);
 		}
-		final byte[] buf = reader.buffer;
-		final byte ch = buf[start];
-		if (ch == '-') {
-			return parseNegativeDecimal(buf, reader, start, end);
-		}
-		return parsePositiveDecimal(buf, reader, start, end);
+		return parseDecimal(reader.buffer, reader, start, end);
 	}
 
-	private static BigDecimal parsePositiveDecimal(final byte[] buf, final JsonReader reader, final int start, final int end) throws IOException {
+	private static BigDecimal parseDecimal(final byte[] buf, final JsonReader reader, final int start, final int end) throws IOException {
+		final boolean neg = buf[start] == '-';
+		final int ds = neg ? start + 1 : start;
 		long value = 0;
 		byte ch = ' ';
-		int i = start;
-		final boolean leadingZero = buf[start] == 48;
+		int i = ds;
+		final boolean leadingZero = buf[ds] == 48;
 		for (; i < end; i++) {
 			ch = buf[i];
 			if (ch == '.' || ch == 'e' || ch == 'E') break;
 			final int ind = ch - 48;
 			if (ind < 0 || ind > 9) {
-				if (leadingZero && i > start + 1) {
+				if (leadingZero && i > ds + 1) {
 					numberException(reader, start, end, "Leading zero is not allowed");
 				}
-				if (i > start && reader.allWhitespace(i, end)) return BigDecimal.valueOf(value);
+				if (i > ds && reader.allWhitespace(i, end)) return signedDecimal(value, neg);
 				numberException(reader, start, end, "Unknown digit", (char)ch);
 			}
 			value = (value << 3) + (value << 1) + ind;
 		}
-		if (i == start) numberException(reader, start, end, "Digit not found");
-		else if (leadingZero && ch != '.' && i > start + 1) numberException(reader, start, end, "Leading zero is not allowed");
-		else if (i == end) return BigDecimal.valueOf(value);
+		if (i == ds) numberException(reader, start, end, "Digit not found");
+		else if (leadingZero && ch != '.' && i > ds + 1) numberException(reader, start, end, "Leading zero is not allowed");
+		else if (i == end) return signedDecimal(value, neg);
 		else if (ch == '.') {
 			i++;
 			if (i == end) numberException(reader, start, end, "Number ends with a dot");
-			int dp = i;
+			final int dp = i;
 			for (; i < end; i++) {
 				ch = buf[i];
 				if (ch == 'e' || ch == 'E') break;
 				final int ind = ch - 48;
 				if (ind < 0 || ind > 9) {
-					if (reader.allWhitespace(i, end)) return BigDecimal.valueOf(value, i - dp);
+					if (reader.allWhitespace(i, end)) return signedDecimal(value, neg, i - dp);
 					numberException(reader, start, end, "Unknown digit", (char)ch);
 				}
 				value = (value << 3) + (value << 1) + ind;
 			}
-			if (i == end) return BigDecimal.valueOf(value, end - dp);
+			if (i == end) return signedDecimal(value, neg, end - dp);
 			else if (ch == 'e' || ch == 'E') {
 				final int ep = i;
 				i++;
 				ch = buf[i];
-				final int exp;
-				if (ch == '-') {
-					exp = parseNegativeInt(buf, reader, i, end);
-				} else if (ch == '+') {
-					exp = parsePositiveInt(buf, reader, i, end, 1);
-				} else {
-					exp = parsePositiveInt(buf, reader, i, end, 0);
-				}
-				return BigDecimal.valueOf(value, ep - dp - exp);
+				final boolean eneg = ch == '-';
+				final int exp = parseExp(buf, reader, i, (eneg || ch == '+') ? i + 1 : i, end, eneg);
+				return signedDecimal(value, neg, ep - dp - exp);
 			}
-			return BigDecimal.valueOf(value, end - dp);
+			return signedDecimal(value, neg, end - dp);
 		} else if (ch == 'e' || ch == 'E') {
 			i++;
 			ch = buf[i];
-			final int exp;
-			if (ch == '-') {
-				exp = parseNegativeInt(buf, reader, i, end);
-			} else if (ch == '+') {
-				exp = parsePositiveInt(buf, reader, i, end, 1);
-			} else {
-				exp = parsePositiveInt(buf, reader, i, end, 0);
-			}
-			return BigDecimal.valueOf(value, -exp);
+			final boolean eneg = ch == '-';
+			final int exp = parseExp(buf, reader, i, (eneg || ch == '+') ? i + 1 : i, end, eneg);
+			return signedDecimal(value, neg, -exp);
 		}
-		return BigDecimal.valueOf(value);
+		return signedDecimal(value, neg);
 	}
 
-	private static BigDecimal parseNegativeDecimal(final byte[] buf, final JsonReader reader, final int start, final int end) throws IOException {
-		long value = 0;
-		byte ch = ' ';
-		int i = start + 1;
-		final boolean leadingZero = buf[start + 1] == 48;
-		for (; i < end; i++) {
-			ch = buf[i];
-			if (ch == '.' || ch == 'e' || ch == 'E') break;
-			final int ind = ch - 48;
-			if (ind < 0 || ind > 9) {
-				if (leadingZero && i > start + 2) {
-					numberException(reader, start, end, "Leading zero is not allowed");
-				}
-				if (i > start + 1 && reader.allWhitespace(i, end)) return BigDecimal.valueOf(value);
-				numberException(reader, start, end, "Unknown digit", (char)ch);
-			}
-			value = (value << 3) + (value << 1) - ind;
-		}
-		if (i == start + 1) numberException(reader, start, end, "Digit not found");
-		else if (leadingZero && ch != '.' && i > start + 2) numberException(reader, start, end, "Leading zero is not allowed");
-		else if (i == end) return BigDecimal.valueOf(value);
-		else if (ch == '.') {
-			i++;
-			if (i == end) numberException(reader, start, end, "Number ends with a dot");
-			int dp = i;
-			for (; i < end; i++) {
-				ch = buf[i];
-				if (ch == 'e' || ch == 'E') break;
-				final int ind = ch - 48;
-				if (ind < 0 || ind > 9) {
-					if (reader.allWhitespace(i, end)) return BigDecimal.valueOf(value, i - dp);
-					numberException(reader, start, end, "Unknown digit", (char)ch);
-				}
-				value = (value << 3) + (value << 1) - ind;
-			}
-			if (i == end) return BigDecimal.valueOf(value, end - dp);
-			else if (ch == 'e' || ch == 'E') {
-				final int ep = i;
-				i++;
-				ch = buf[i];
-				final int exp;
-				if (ch == '-') {
-					exp = parseNegativeInt(buf, reader, i, end);
-				} else if (ch == '+') {
-					exp = parsePositiveInt(buf, reader, i, end, 1);
-				} else {
-					exp = parsePositiveInt(buf, reader, i, end, 0);
-				}
-				return BigDecimal.valueOf(value, ep - dp - exp);
-			}
-			return BigDecimal.valueOf(value, end - dp);
-		} else if (ch == 'e' || ch == 'E') {
-			i++;
-			ch = buf[i];
-			final int exp;
-			if (ch == '-') {
-				exp = parseNegativeInt(buf, reader, i, end);
-			} else if (ch == '+') {
-				exp = parsePositiveInt(buf, reader, i, end, 1);
-			} else {
-				exp = parsePositiveInt(buf, reader, i, end, 0);
-			}
-			return BigDecimal.valueOf(value, -exp);
-		}
-		return BigDecimal.valueOf(value);
+	private static BigDecimal signedDecimal(final long magnitude, final boolean neg) {
+		return neg ? BigDecimal.valueOf(-magnitude) : BigDecimal.valueOf(magnitude);
+	}
+
+	private static BigDecimal signedDecimal(final long magnitude, final boolean neg, final int scale) {
+		return neg ? BigDecimal.valueOf(-magnitude, scale) : BigDecimal.valueOf(magnitude, scale);
 	}
 
 	public static void serialize(@Nullable final BigInteger value, final JsonWriter sw) {
@@ -1571,28 +1478,16 @@ public abstract class NumberConverter {
 				final int ep = i;
 				i++;
 				ch = buf[i];
-				final int exp;
-				if (ch == '-') {
-					exp = parseNegativeInt(buf, reader, i, end);
-				} else if (ch == '+') {
-					exp = parsePositiveInt(buf, reader, i, end, 1);
-				} else {
-					exp = parsePositiveInt(buf, reader, i, end, 0);
-				}
+				final boolean eneg = ch == '-';
+				final int exp = parseExp(buf, reader, i, (eneg || ch == '+') ? i + 1 : i, end, eneg);
 				return bigDecimalOrDouble(BigDecimal.valueOf(value, ep - dp - exp), reader.unknownNumbers);
 			}
 			return BigDecimal.valueOf(value, end - dp);
 		} else if (ch == 'e' || ch == 'E') {
 			i++;
 			ch = buf[i];
-			final int exp;
-			if (ch == '-') {
-				exp = parseNegativeInt(buf, reader, i, end);
-			} else if (ch == '+') {
-				exp = parsePositiveInt(buf, reader, i, end, 1);
-			} else {
-				exp = parsePositiveInt(buf, reader, i, end, 0);
-			}
+			final boolean eneg = ch == '-';
+			final int exp = parseExp(buf, reader, i, (eneg || ch == '+') ? i + 1 : i, end, eneg);
 			return bigDecimalOrDouble(BigDecimal.valueOf(value, -exp), reader.unknownNumbers);
 		}
 		return bigDecimalOrDouble(BigDecimal.valueOf(value), reader.unknownNumbers);
@@ -1638,28 +1533,16 @@ public abstract class NumberConverter {
 				final int ep = i;
 				i++;
 				ch = buf[i];
-				final int exp;
-				if (ch == '-') {
-					exp = parseNegativeInt(buf, reader, i, end);
-				} else if (ch == '+') {
-					exp = parsePositiveInt(buf, reader, i, end, 1);
-				} else {
-					exp = parsePositiveInt(buf, reader, i, end, 0);
-				}
+				final boolean eneg = ch == '-';
+				final int exp = parseExp(buf, reader, i, (eneg || ch == '+') ? i + 1 : i, end, eneg);
 				return bigDecimalOrDouble(BigDecimal.valueOf(value, ep - dp - exp), reader.unknownNumbers);
 			}
 			return bigDecimalOrDouble(BigDecimal.valueOf(value, end - dp), reader.unknownNumbers);
 		} else if (ch == 'e' || ch == 'E') {
 			i++;
 			ch = buf[i];
-			final int exp;
-			if (ch == '-') {
-				exp = parseNegativeInt(buf, reader, i, end);
-			} else if (ch == '+') {
-				exp = parsePositiveInt(buf, reader, i, end, 1);
-			} else {
-				exp = parsePositiveInt(buf, reader, i, end, 0);
-			}
+			final boolean eneg = ch == '-';
+			final int exp = parseExp(buf, reader, i, (eneg || ch == '+') ? i + 1 : i, end, eneg);
 			return bigDecimalOrDouble(BigDecimal.valueOf(value, -exp), reader.unknownNumbers);
 		}
 		return bigDecimalOrDouble(BigDecimal.valueOf(value), reader.unknownNumbers);

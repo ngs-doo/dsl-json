@@ -80,10 +80,23 @@ public abstract class BoolConverter {
 	}
 
 	public static boolean deserialize(final JsonReader reader) throws IOException {
-		if (reader.wasTrue()) {
-			return true;
-		} else if (reader.wasFalse()) {
-			return false;
+		final byte[] buf = reader.buffer;
+		final int ci = reader.getCurrentIndex();
+		final int len = reader.length();
+		final byte b = reader.last();
+		if (b == 't') {
+			if (ci + 2 < len && buf[ci] == 'r' && buf[ci + 1] == 'u' && buf[ci + 2] == 'e') {
+				reader.advance(3);
+				return true;
+			}
+			throw reader.newParseErrorAt("Invalid true constant found", 0);
+		}
+		if (b == 'f') {
+			if (ci + 3 < len && buf[ci] == 'a' && buf[ci + 1] == 'l' && buf[ci + 2] == 's' && buf[ci + 3] == 'e') {
+				reader.advance(4);
+				return false;
+			}
+			throw reader.newParseErrorAt("Invalid false constant found", 0);
 		}
 		throw reader.newParseErrorAt("Found invalid boolean value", 0);
 	}
