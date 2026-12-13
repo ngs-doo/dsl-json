@@ -11,6 +11,32 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 
+final class NameIndex<T> {
+	static final int GOLDEN = 0x9E3779B1;
+
+	final int shift;
+	final DecodePropertyInfo<T>[] entries;
+
+	@SuppressWarnings("unchecked")
+	NameIndex(final DecodePropertyInfo<T>[] decoders) {
+		int size = 4;
+		while (size < decoders.length * 2) {
+			size <<= 1;
+		}
+		this.shift = 32 - Integer.numberOfTrailingZeros(size);
+		this.entries = (DecodePropertyInfo<T>[]) new DecodePropertyInfo<?>[size];
+		final int mask = size - 1;
+		for (int i = 0; i < decoders.length; i++) {
+			final DecodePropertyInfo<T> ri = decoders[i];
+			int slot = (ri.hash * GOLDEN) >>> this.shift;
+			while (this.entries[slot] != null) {
+				slot = (slot + 1) & mask;
+			}
+			this.entries[slot] = ri;
+		}
+	}
+}
+
 public class DecodePropertyInfo<T> {
 
 	public final String name;
@@ -30,18 +56,22 @@ public class DecodePropertyInfo<T> {
 	}
 
 	static int calcHash(String name) {
+		final byte[] bytes = name.getBytes(StandardCharsets.UTF_8);
 		long hash = 0x811c9dc5;
-		for (int x = 0; x < name.length(); x++) {
-			hash ^= (byte) name.charAt(x);
+		for (int i = 0; i < bytes.length; i++) {
+			byte b = bytes[i];
+			hash ^= b;
 			hash *= 0x1000193;
 		}
 		return (int) hash;
 	}
 
 	static int calcWeakHash(String name) {
+		final byte[] bytes = name.getBytes(StandardCharsets.UTF_8);
 		int hash = 0;
-		for (int x = 0; x < name.length(); x++) {
-			hash += (byte) name.charAt(x);
+		for (int i = 0; i < bytes.length; i++) {
+			byte b = bytes[i];
+			hash += b;
 		}
 		return hash;
 	}
@@ -74,9 +104,9 @@ public class DecodePropertyInfo<T> {
 			DecodePropertyInfo<T> ri = decoders[i];
 			if (!hashes.add(ri.hash)) {
 				for (int j = 0; j < decoders.length; j++) {
-					final DecodePropertyInfo si = decoders[j];
+					final DecodePropertyInfo<T> si = decoders[j];
 					if (si.hash == ri.hash && !si.exactName) {
-						decoders[j] = new DecodePropertyInfo<>(ri.name, true, ri.mandatory, ~0L, -1, ri.index, ri.nonNull, ri.hash, ri.weakHash, ri.value, ri.nameBytes);
+						decoders[j] = new DecodePropertyInfo<>(si.name, true, si.mandatory, ~0L, -1, si.index, si.nonNull, si.hash, si.weakHash, si.value, si.nameBytes);
 					}
 				}
 			}

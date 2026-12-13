@@ -257,13 +257,13 @@ class GeneratorAttributesSpec extends Specification {
 
     "handles classes without generated properties" >> {
       val src = build(classOf[models.TEmpty])
-      src must contain("""def bindAttr(): Unit = {
-        reader.getNextToken(); reader.skip()
+      src must contain("""def bindAttr(nameHash: Int): Unit = nameHash match {
+        case _ => { reader.getNextToken(); reader.skip() }
       }""")
       src must contain("new com.dslplatform.json.codegen.models.TEmpty()")
       val src2 = build(classOf[models.TAllIgnored])
-      src2 must contain("""def bindAttr(): Unit = {
-        reader.getNextToken(); reader.skip()
+      src2 must contain("""def bindAttr(nameHash: Int): Unit = nameHash match {
+        case _ => { reader.getNextToken(); reader.skip() }
       }""")
     }
 

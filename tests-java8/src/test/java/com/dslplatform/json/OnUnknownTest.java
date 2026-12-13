@@ -118,8 +118,8 @@ public class OnUnknownTest {
 			dslJson.deserialize(Empty.class, input, input.length);
 			Assert.fail("Expecting exception");
 		} catch (Exception ex) {
-			Assert.assertTrue(ex.getMessage().contains("Expecting '}' for object end since unknown properties are not allowed on com.dslplatform.json.OnUnknownTest.Empty"));
-			Assert.assertTrue(ex.getMessage().contains("at position: 3"));
+			Assert.assertTrue(ex.getMessage().contains("Unknown property detected: 'a'"));
+			Assert.assertTrue(ex.getMessage().contains("at position: 1"));
 		}
 	}
 

@@ -39,7 +39,7 @@ object ScalaEnumAsTraitAnalyzer {
         val map = new util.HashMap[T, Array[Byte]]()
         val decoders = new Array[DecodePropertyInfo[T]](values.size)
         emptyCtorObjects.foreach { case (n, i) =>
-          decoders(map.size) = new DecodePropertyInfo[T](n, false, false, map.size, false, i);
+          decoders(map.size) = new DecodePropertyInfo[T](n, true, false, map.size, false, i);
           map.put(i, s""""$n"""".getBytes(StandardCharsets.UTF_8))
         }
         Some(new ScalaTraitDescription[T](manifest, map, decoders))

@@ -494,12 +494,10 @@ public class JavaValidationTest extends AbstractAnnotationProcessorTest {
 	}
 
 	@Test
-	public void disallowDuplicatesOnDifferentAlternatives() {
-		List<Diagnostic<? extends JavaFileObject>> diagnostics = compileTestCase(DuplicateHashNotAllowed.class);
-		Assert.assertEquals(1, diagnostics.size());
-		Assert.assertEquals(Diagnostic.Kind.ERROR, diagnostics.get(0).getKind());
-		String error = diagnostics.get(0).getMessage(Locale.ENGLISH);
-		Assert.assertTrue(error.contains("Duplicate hash value detected"));
+	public void allowedDuplicatesOnDifferentAlternatives() {
+		// a duplicate FNV hash between a property and another property's alternative name
+		// is handled by exact-name verification in the generated switch, not a compile error
+		checkValidCompilation(DuplicateHashNotAllowed.class);
 	}
 
 	@Test

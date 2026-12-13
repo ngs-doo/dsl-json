@@ -67,6 +67,11 @@ case class TAttr(
   @JsonAttribute(name = "b2", alternativeNames = Array("b_alt1", "b_alt2")) b: String
 )
 
+// n3307663 and n519524 collide under FNV-1a-32 (same hash value); the generator must emit
+// a single case label for them with exact-name verification selecting the property
+@CompiledJson
+case class TCollideNames(n3307663: Int, n519524: String)
+
 @CompiledJson
 class TPlain {
   var x: Int = 0

@@ -137,7 +137,12 @@ class EnumTemplate {
 				for(String c : si.constants) {
 					int hash = StructInfo.calcHash(c);
 					code.append("\t\t\t\tcase ").append(Integer.toString(hash)).append(":\n");
-					code.append("\t\t\t\t\treturn ").append(className).append(".").append(c).append(";\n");
+					code.append("\t\t\t\t\tif (reader.wasLastName(\"").append(c).append("\")) return ").append(className).append(".").append(c).append(";\n");
+					if (si.onUnknown == CompiledJson.Behavior.IGNORE) {
+						code.append("\t\t\t\t\treturn ").append(className).append(".").append(si.constants.get(0)).append(";\n");
+					} else {
+						code.append("\t\t\t\t\treturn ").append(className).append(".valueOf(reader.getLastName());\n");
+					}
 				}
 				code.append("\t\t\t\tdefault:\n");
 				if (si.onUnknown == CompiledJson.Behavior.IGNORE) {

@@ -389,9 +389,23 @@ class GeneratorUnitSpec extends Specification {
     "emits custom and alternative names" >> {
       val shape = shapeOf(classOf[models.TAttr]).get
       val src = ScalaCodeGenerator.build(shape, "_TAttr_DslJsonConverter")
-      src must contain("""reader.wasLastName("custom_name")""")
-      src must contain("""reader.wasLastName("b2") || reader.wasLastName("b_alt1") || reader.wasLastName("b_alt2")""")
+      // expected constants: FNV-1a-32 over UTF-8 wire names (JsonReader.calcHash-compatible)
+      src must contain(s"""case ${fnv32("custom_name")} =>""")
+      src must contain(s"""case ${fnv32("b2")} =>""")
+      src must contain(s"""case ${fnv32("b_alt1")} =>""")
+      src must contain(s"""case ${fnv32("b_alt2")} =>""")
+      src must not contain "reader.wasLastName(\"custom_name\")"
       src must contain("""writer.writeAscii("\"custom_name\":")""")
+    }
+
+    "emits a verified chain for colliding property name hashes" >> {
+      val shape = shapeOf(classOf[models.TCollideNames]).get
+      val src = ScalaCodeGenerator.build(shape, "_TCollideNames_DslJsonConverter")
+      val h = fnv32("n3307663")
+      assert(h == fnv32("n519524"), "test names must actually collide")
+      src must contain(s"case $h =>")
+      src must contain(s"""case $h => { if(reader.wasLastName("n3307663"))""")
+      src must contain("""else if(reader.wasLastName("n519524"))""")
     }
 
     "emits setter-based reads for plain classes" >> {
@@ -481,12 +495,25 @@ class GeneratorUnitSpec extends Specification {
       val shape = shapeOf(classOf[models.THinted]).getOrElse(sys.error("expected a shape"))
       val src = ScalaCodeGenerator.build(shape, "_THinted_DslJsonConverter")
       src must contain("""writer.writeAscii("\"type\":\"com.dslplatform.json.codegen.models.THinted\"")""")
-      src must contain("""else if(reader.wasLastName("type")) { reader.getNextToken(); reader.skip() }""")
+      src must contain(s"""case ${fnv32("type")} => { reader.getNextToken(); reader.skip() }""")
       // shadowed discriminator: excluded in favor of the property
       shapeOf(classOf[models.THintShadowed]).get.discriminator must beNone
       // FAIL mode validates the hint value
       val failSrc = ScalaCodeGenerator.build(shapeOf(classOf[models.THintFail]).get, "_X_DslJsonConverter")
       failSrc must contain("""throw reader.newParseErrorWith("Unknown property detected", reader.getLastName.length + 3""")
     }
+  }
+
+  /** FNV-1a-32 over the UTF-8 bytes of the name — mirrors JsonReader.calcHash. */
+  private def fnv32(name: String): Int = {
+    val bytes = name.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+    var h = 0x811c9dc5
+    var i = 0
+    while (i < bytes.length) {
+      h ^= bytes(i)
+      h *= 0x1000193
+      i += 1
+    }
+    h
   }
 }

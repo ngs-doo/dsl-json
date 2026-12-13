@@ -24,7 +24,7 @@
 			</activation>
 			<modules>
 				<module>library</module>
-				<module>android</module>
+				<!--module>android</module-->
 				<module>tests-processor</module>
 				<module>tests-java8</module>
 				<module>tests-java8-external-models</module>

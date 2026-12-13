@@ -14,6 +14,7 @@ public final class ImmutableDescription<T> extends WriteDescription<T> implement
 	private final Object[] defArgs;
 	private final Settings.Function<Object[], T> newInstance;
 	private final DecodePropertyInfo<JsonReader.ReadObject>[] decoders;
+	private final NameIndex<JsonReader.ReadObject> dispatch;
 	private final boolean skipOnUnknown;
 	private final boolean hasMandatory;
 	private final long mandatoryFlag;
@@ -49,6 +50,7 @@ public final class ImmutableDescription<T> extends WriteDescription<T> implement
 		this.defArgs = defArgs;
 		this.newInstance = newInstance;
 		this.decoders = DecodePropertyInfo.prepare(decoders, defArgs.length);
+		this.dispatch = new NameIndex<>(this.decoders);
 		this.skipOnUnknown = skipOnUnknown;
 		int mandatoryCount = 0;
 		for (DecodePropertyInfo<JsonReader.ReadObject> ri : this.decoders) {
@@ -81,60 +83,20 @@ public final class ImmutableDescription<T> extends WriteDescription<T> implement
 		final Object[] args = defArgs.clone();
 		long currentMandatory = mandatoryFlag;
 		final BitSet currentBits = mandatoryBits != null ? (BitSet) mandatoryBits.clone() : null;
-		int i = 0;
-		while(i < decoders.length) {
-			final DecodePropertyInfo<JsonReader.ReadObject> ri = decoders[i++];
-			final int weakHash = reader.fillNameWeakHash();
-			if (weakHash != ri.weakHash || !reader.wasLastName(ri.nameBytes)) {
-				return readObjectSlow(args, reader, currentMandatory, currentBits);
-			}
-			reader.getNextToken();
-			if (ri.nonNull && reader.wasNull()) {
-				throw reader.newParseErrorWith("Null value found for non-null attribute", ri.name);
-			}
-			args[ri.index] = ri.value.read(reader);
-			currentMandatory = currentMandatory & ri.mandatoryValue;
-			clearMandatory(ri, currentBits);
-			if (reader.getNextToken() == ',' && i != decoders.length) reader.getNextToken();
-			else break;
-		}
-		return finalChecks(args, reader, currentMandatory, currentBits);
-	}
-
-	private static void clearMandatory(DecodePropertyInfo<?> ri, @Nullable BitSet currentBits) {
-		if (currentBits != null && ri.mandatoryIndex >= 0) currentBits.clear(ri.mandatoryIndex);
-	}
-
-	@Nullable
-	private T readObjectSlow(final Object[] args, final JsonReader reader, long currentMandatory, BitSet currentBits) throws IOException {
-		boolean processed = false;
-		final int oldHash = reader.getLastHash();
-		for (final DecodePropertyInfo<JsonReader.ReadObject> ri : decoders) {
-			if (oldHash != ri.hash) continue;
-			if (ri.exactName) {
-				if (!reader.wasLastName(ri.nameBytes)) continue;
-			}
-			reader.getNextToken();
-			if (ri.nonNull && reader.wasNull()) {
-				throw reader.newParseErrorWith("Null value found for non-null attribute", ri.name);
-			}
-			args[ri.index] = ri.value.read(reader);
-			currentMandatory = currentMandatory & ri.mandatoryValue;
-			clearMandatory(ri, currentBits);
-			processed = true;
-			break;
-		}
-		if (!processed) skip(reader);
-		else reader.getNextToken();
-		while (reader.last() == ','){
-			reader.getNextToken();
+		final DecodePropertyInfo<JsonReader.ReadObject>[] entries = dispatch.entries;
+		final int shift = dispatch.shift;
+		final int mask = entries.length - 1;
+		while (true) {
 			final int hash = reader.fillName();
-			processed = false;
-			for (final DecodePropertyInfo<JsonReader.ReadObject> ri : decoders) {
-				if (hash != ri.hash) continue;
-				if (ri.exactName) {
-					if (!reader.wasLastName(ri.nameBytes)) continue;
-				}
+			int slot = (hash * NameIndex.GOLDEN) >>> shift;
+			DecodePropertyInfo<JsonReader.ReadObject> ri = entries[slot];
+			while (ri != null && (ri.hash != hash || (ri.exactName && !reader.wasLastName(ri.nameBytes)))) {
+				slot = (slot + 1) & mask;
+				ri = entries[slot];
+			}
+			if (ri == null) {
+				skip(reader);
+			} else {
 				reader.getNextToken();
 				if (ri.nonNull && reader.wasNull()) {
 					throw reader.newParseErrorWith("Null value found for non-null attribute", ri.name);
@@ -142,29 +104,20 @@ public final class ImmutableDescription<T> extends WriteDescription<T> implement
 				args[ri.index] = ri.value.read(reader);
 				currentMandatory = currentMandatory & ri.mandatoryValue;
 				clearMandatory(ri, currentBits);
-				processed = true;
-				break;
+				reader.getNextToken();
 			}
-			if (!processed) skip(reader);
-			else reader.getNextToken();
-		}
-		return finalChecks(args, reader, currentMandatory, currentBits);
-	}
-
-	@Nullable
-	private T finalChecks(Object[] args, JsonReader reader, long currentMandatory, BitSet currentBits) throws IOException {
-		if (reader.last() != '}') {
-			if (reader.last() != ',') {
-				throw reader.newParseError(endError);
-			}
+			if (reader.last() != ',') break;
 			reader.getNextToken();
-			reader.fillNameWeakHash();
-			return readObjectSlow(args, reader, currentMandatory, currentBits);
 		}
+		if (reader.last() != '}') throw reader.newParseError(endError);
 		if (hasMandatory && (currentBits != null ? !currentBits.isEmpty() : currentMandatory != 0)) {
 			DecodePropertyInfo.showMandatoryError(reader, currentMandatory, currentBits, decoders);
 		}
 		return newInstance.apply(args);
+	}
+
+	private static void clearMandatory(DecodePropertyInfo<?> ri, @Nullable BitSet currentBits) {
+		if (currentBits != null && ri.mandatoryIndex >= 0) currentBits.clear(ri.mandatoryIndex);
 	}
 
 	private void skip(final JsonReader reader) throws IOException {

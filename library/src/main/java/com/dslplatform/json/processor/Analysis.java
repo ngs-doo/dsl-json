@@ -482,14 +482,6 @@ public class Analysis {
 							info.builder.annotation);
 				}
 			}
-			if (info.checkHashCollision()) {
-				hasError = true;
-				messager.printMessage(
-						Diagnostic.Kind.ERROR,
-						"Duplicate hash value detected. Unable to create binding for: '" + className + "'. Remove (or reduce) alternativeNames from @JsonAttribute to resolve this issue." + info.pathDescription(),
-						info.element,
-						info.annotation);
-			}
 			if (info.deserializeAs != null) {
 				StructInfo target = structs.get(info.deserializeAs.asType().toString());
 				info.setDeserializeTarget(target);

@@ -436,39 +436,51 @@ object ScalaCodeGenerator {
       // only be passed at construction (see emitConstruction)
       shape.fields.foreach(f => sb.append(s"    ${varDecl(f, false)}\n"))
     } else if (!bindMode) {
-      // bind mode: the instance is the bind method's parameter — no construction here
       sb.append(s"    val inst = new $fq()\n")
     }
     mandatoryFields.foreach(f => sb.append(s"    var __seen_${f.name} = false\n"))
     sb.append("    if (reader.last() != '}') {\n")
-    sb.append("      def bindAttr(): Unit = {\n")
-    if (shape.fields.isEmpty) {
-      emitHintBranch(sb, shape, first = true)
-      // every property of a class without generated properties is unknown
-      sb.append(unknownBranch(shape, first = shape.discriminator.isEmpty))
-    } else {
-      shape.fields.zipWithIndex.foreach { case (f, i) =>
-        val kw = if (i == 0) "if" else "else if"
-        val names = (f.jsonName +: f.altNames).map(n => s"""reader.wasLastName("$n")""").mkString(" || ")
-        val target = if (shape.isCase || shape.ctorArgs.nonEmpty || shape.factory.nonEmpty || shape.creatorArgs.nonEmpty || shape.builder.isDefined) ident(f.name) else s"inst.${ident(f.name)}"
-        val seenSet = if (f.mandatory) s"__seen_${f.name} = true; " else ""
-        // a generic plain setter takes the Any-substituted type: cast when it differs from the read's rendering
-        val assignCast = if (!shape.isCase && generic && FieldKind.containsTypeParam(f.kind)) {
-          val w = widenToAny(f.kind)
-          if (w != scalaTypeName(f.kind)) s".asInstanceOf[$w]" else ""
-        } else ""
-        sb.append(s"""        $kw($names) { $seenSet reader.getNextToken(); ${nullCheck(f)}$target = ${readExpr(f, delegateIndex, bindMode, target)}$assignCast; reader.getNextToken() }\n""")
-      }
-      emitHintBranch(sb, shape, first = false)
-      sb.append(unknownBranch(shape, first = false))
+    val unknownCase = unknownStmt(shape)
+    val entries = scala.collection.mutable.ArrayBuffer.empty[(Int, String, String)]
+    shape.fields.foreach { f =>
+      val target = if (shape.isCase || shape.ctorArgs.nonEmpty || shape.factory.nonEmpty || shape.creatorArgs.nonEmpty || shape.builder.isDefined) ident(f.name) else s"inst.${ident(f.name)}"
+      val seenSet = if (f.mandatory) s"__seen_${f.name} = true; " else ""
+      val assignCast = if (!shape.isCase && generic && FieldKind.containsTypeParam(f.kind)) {
+        val w = widenToAny(f.kind)
+        if (w != scalaTypeName(f.kind)) s".asInstanceOf[$w]" else ""
+      } else ""
+      val body = s"$seenSet reader.getNextToken(); ${nullCheck(f)}$target = ${readExpr(f, delegateIndex, bindMode, target)}$assignCast; reader.getNextToken()"
+      (f.jsonName +: f.altNames).foreach(n => entries += ((fnv32(n), n, body)))
     }
+    shape.discriminator.foreach(d => entries += ((fnv32(d), d, hintBody(shape))))
+    val order = scala.collection.mutable.ArrayBuffer.empty[Int]
+    val byHash = scala.collection.mutable.HashMap.empty[Int, scala.collection.mutable.ArrayBuffer[(String, String)]]
+    entries.foreach { case (h, n, b) =>
+      if (!byHash.contains(h)) order += h
+      byHash.getOrElseUpdate(h, scala.collection.mutable.ArrayBuffer.empty[(String, String)]) += ((n, b))
+    }
+    sb.append("      def bindAttr(nameHash: Int): Unit = nameHash match {\n")
+    order.foreach { h =>
+      val distinctEntries = byHash(h).distinct
+      if (distinctEntries.length == 1) {
+        sb.append(s"""        case $h => { ${distinctEntries.head._2} }\n""")
+      } else if (distinctEntries.map(_._2).distinct.length == 1) {
+        val conds = distinctEntries.map(_._1).map(n => s"""reader.wasLastName("$n")""").mkString(" || ")
+        sb.append(s"""        case $h => { if ($conds) { ${distinctEntries.head._2} } else { $unknownCase } }\n""")
+      } else {
+        val chain = distinctEntries.zipWithIndex.map { case ((n, b), i) =>
+          val kw = if (i == 0) "if" else "else if"
+          s"""$kw(reader.wasLastName("$n")) { $b }"""
+        }.mkString(" ")
+        sb.append(s"""        case $h => { $chain else { $unknownCase } }\n""")
+      }
+    }
+    sb.append(s"""        case _ => { $unknownCase }\n""")
     sb.append("      }\n")
-    sb.append("      reader.fillName()\n")
-    sb.append("      bindAttr()\n")
+    sb.append("      bindAttr(reader.fillName())\n")
     sb.append("      while (reader.last() == ',') {\n")
     sb.append("        reader.getNextToken()\n")
-    sb.append("        reader.fillName()\n")
-    sb.append("        bindAttr()\n")
+    sb.append("        bindAttr(reader.fillName())\n")
     sb.append("      }\n")
     sb.append(s"""      if (reader.last() != '}') throw reader.newParseError("Expecting '}' in object ${valueRef(shape)}")\n""")
     sb.append("    }\n")
@@ -476,19 +488,10 @@ object ScalaCodeGenerator {
     emitConstruction(sb, shape, fq)
   }
 
-  /**
-   * Constructor call. Generic classes are instantiated with explicit `Any` type arguments
-   * (the actual ones are per-manifest; erasure makes the instantiation moot at runtime).
-   */
   private def emitConstruction(sb: StringBuilder, shape: CaseClassShape, fq: String): Unit = {
     if (shape.isModule) {
-      // a case object is a singleton: the object reference *is* the parsed value
-      // (MODULE$ identity — `new` would break both compile and identity)
       sb.append(s"    ${valueRef(shape)}\n")
     } else if (shape.factory.isDefined) {
-      // Java's annotatedFactory parity: construction goes through the @JsonCreator
-      // companion method — properties pass as named arguments matched by parameter name
-      // or wire name; unmatched factory parameters keep their defaults
       val fc = shape.factory.get
       val args = fc.params.flatMap { p =>
         shape.fields.find(f => f.name == p.name || p.wireName.contains(f.jsonName)).map(f => s"${ident(p.name)} = ${ident(f.name)}")
@@ -496,8 +499,6 @@ object ScalaCodeGenerator {
       val call = s"$fq.${ident(fc.methodName)}(${args.mkString(", ")})"
       if (!shape.isCase) {
         sb.append(s"    val inst = $call\n")
-        // plain classes: fields the factory does not take are assigned through their
-        // setters (plain-class properties always have one)
         shape.fields.filterNot(f => fc.params.exists(p => f.name == p.name || p.wireName.contains(f.jsonName)))
           .foreach(f => sb.append(s"    inst.${ident(f.name)} = ${ident(f.name)}\n"))
         sb.append("    inst\n")
@@ -505,15 +506,11 @@ object ScalaCodeGenerator {
     } else if (!shape.isCase) {
       shape.builder match {
         case Some(b) =>
-          // builder pattern (Java's BuilderInfo parity): fq.factory().property(v)….build();
-          // Case A discovery (annotated build method, no factory) instantiates the builder directly
           val chain = shape.fields.map(f => s".${ident(f.name)}(${ident(f.name)})").mkString
           val start = b.factory.map(f => s"$fq.${ident(f)}()").getOrElse(s"new ${b.builderFq}()")
           sb.append(s"    val inst = $start$chain.${ident(b.build)}()\n")
         case None =>
           if (shape.creatorArgs.nonEmpty || shape.ctorArgs.nonEmpty) {
-            // plain class built through a constructor: creator-ctor matched properties take
-            // precedence (selectedConstructor parity), else ctor-bound primary parameters — then assign the rest
             val args = if (shape.creatorArgs.nonEmpty) shape.creatorArgs else shape.ctorArgs
             sb.append(s"    val inst = new $fq(${args.map(identCtorArg(shape, _)).mkString(", ")})\n")
             shape.fields.filterNot(f => args.contains(f.name)).foreach(f => sb.append(s"    inst.${ident(f.name)} = ${ident(f.name)}\n"))
@@ -547,10 +544,6 @@ object ScalaCodeGenerator {
     }
   }
 
-  /**
-   * Indices of the actual type arguments feeding bare `Array[T]` field elements — empty
-   * when the shape has no generic array fields (containers of T stay on the typed path).
-   */
   private def genericArrayElementIndices(shape: CaseClassShape): Seq[Int] =
     if (shape.typeParameters.isEmpty) Nil
     else shape.fields.flatMap {
@@ -562,46 +555,37 @@ object ScalaCodeGenerator {
       case _ => None
     }.distinct
 
-  /** Hint value for the class-level discriminator: the name alias, or the dotted binary name (modules drop the trailing '$'). */
   private def hintValue(shape: CaseClassShape): String =
     shape.deserializeName.getOrElse(valueRef(shape))
 
-  /**
-   * The discriminator hint, always written first regardless of the omit policy — consumers
-   * identify payloads without $type dispatch, mirroring the Java processor's writeObject.
-   */
   private def emitHintWrite(sb: StringBuilder, shape: CaseClassShape, resetFirst: Boolean): Unit =
     shape.discriminator.foreach { d =>
       sb.append(s"""      writer.writeAscii("\\"$d\\":\\"${hintValue(shape)}\\"")\n""")
       if (resetFirst) sb.append("      first = false\n")
     }
 
-  /**
-   * Consumes the discriminator hint on read (object format only). Under onUnknown = FAIL the
-   * value must match the class's own hint, mirroring the Java processor's bindSlow case.
-   */
-  private def emitHintBranch(sb: StringBuilder, shape: CaseClassShape, first: Boolean): Unit =
-    shape.discriminator.foreach { d =>
-      val kw = if (first) "if" else "else if"
-      if (shape.onUnknown == "FAIL") {
-        val name = hintValue(shape)
-        sb.append(s"""        $kw(reader.wasLastName("$d")) { reader.getNextToken(); reader.calcHash(); if (!reader.wasLastName("$name")) throw reader.newParseErrorWith("Unknown property detected", reader.getLastName.length + 3, "", "Unknown property detected", reader.getLastName, ""); reader.getNextToken() }\n""")
-      } else {
-        sb.append(s"""        $kw(reader.wasLastName("$d")) { reader.getNextToken(); reader.skip() }\n""")
-      }
+  private def hintBody(shape: CaseClassShape): String =
+    if (shape.onUnknown == "FAIL") {
+      val name = hintValue(shape)
+      s"""reader.getNextToken(); reader.calcHash(); if (!reader.wasLastName("$name")) throw reader.newParseErrorWith("Unknown property detected", reader.getLastName.length + 3, "", "Unknown property detected", reader.getLastName, ""); reader.getNextToken()"""
+    } else "reader.getNextToken(); reader.skip()"
+
+  private def unknownStmt(shape: CaseClassShape): String =
+    if (shape.onUnknown == "FAIL")
+      """val __unknown = reader.getLastName; throw reader.newParseErrorWith("Unknown property detected", __unknown.length + 3, "", "Unknown property detected", __unknown, "")"""
+    else "reader.getNextToken(); reader.skip()"
+
+  private def fnv32(name: String): Int = {
+    val bytes = name.getBytes(StandardCharsets.UTF_8)
+    var h = 0x811c9dc5
+    var i = 0
+    while (i < bytes.length) {
+      h ^= bytes(i)
+      h *= 0x1000193
+      i += 1
     }
-
-  /** Unknown-property branch: skip by default, fail with the Java processor's message on onUnknown=FAIL. */
-  private def unknownBranch(shape: CaseClassShape, first: Boolean): String = {
-    val stmt =
-      if (shape.onUnknown == "FAIL")
-        """val __unknown = reader.getLastName; throw reader.newParseErrorWith("Unknown property detected", __unknown.length + 3, "", "Unknown property detected", __unknown, "")"""
-      else "reader.getNextToken(); reader.skip()"
-    if (first) s"        $stmt\n"
-    else s"        else { $stmt }\n"
+    h
   }
-
-  // ---- object format writer ----
 
   private def emitObjectWriter(sb: StringBuilder, shape: CaseClassShape, fq: String, simple: String, delegates: Seq[FieldKind], delegateIndex: Map[String, Int]): Unit = {
     val writerParams = ("json: DslJson[_]" +: writerParamList(delegates)).mkString(", ")
@@ -622,13 +606,7 @@ object ScalaCodeGenerator {
     sb.append("  }\n}\n\n")
   }
 
-  /**
-   * Per-property write lines (index order, omit conditions). fullParam=None emits plain
-   * conditions; Some(name) wraps them with `name || cond` and tracks a `wrote` flag
-   * (used by the dual-format FormatConverter).
-   */
   private def objectWriteFields(sb: StringBuilder, shape: CaseClassShape, delegateIndex: Map[String, Int], fullParam: Option[String]): Unit = {
-    // properties with an explicit index are written first (ascending), the rest keeps declaration order — same as the Java processor
     val writeOrder = shape.fields.sortBy(f => if (f.index != -1) f.index else Int.MaxValue)
     writeOrder.foreach { f =>
       val wroteSuffix = if (fullParam.isDefined) "; wrote = true" else ""
@@ -648,15 +626,12 @@ object ScalaCodeGenerator {
     }
   }
 
-  /** @CompiledJson(objectFormatPolicy = ...) maps onto the writer flags like the Java processor. */
   private def policyFlags(shape: CaseClassShape): (String, String) = shape.objectFormatPolicy match {
     case "MINIMAL" => ("true", "false")
     case "FULL" => ("false", "true")
     case "NON_NULL" => ("false", "false")
     case _ => ("json.omitDefaults", "!json.omitDefaults && !json.omitNulls")
   }
-
-  // ---- array format ----
 
   private def emitArrayReader(sb: StringBuilder, shape: CaseClassShape, fq: String, simple: String, delegates: Seq[FieldKind], delegateIndex: Map[String, Int]): Unit = {
     val readerParams = readerParamList(delegates).mkString(", ")
@@ -667,19 +642,14 @@ object ScalaCodeGenerator {
     sb.append("  }\n}\n\n")
   }
 
-  /** Positional array parse — same token sequence as the Java processor's fromArray. */
   private def arrayReadBody(sb: StringBuilder, shape: CaseClassShape, fq: String, delegateIndex: Map[String, Int]): Unit = {
     val generic = shape.typeParameters.nonEmpty
     if (shape.isCase) {
       shape.fields.foreach(f => sb.append(s"    ${varDecl(f, generic)}\n"))
     } else if (generic) {
-      // generic plain class: explicit Any type arguments — the setters take the
-      // Any-substituted types (mirrors objectParseBody)
       val anyArgs = shape.typeParameters.map(_ => "Any").mkString(", ")
       sb.append(s"    val inst = new $fq[$anyArgs]()\n")
     } else if (shape.ctorArgs.nonEmpty || shape.factory.nonEmpty || shape.creatorArgs.nonEmpty || shape.builder.isDefined) {
-      // ctor-bound properties read into vars; construction (and the setter-bound
-      // assignments) happen at the end — see emitConstruction
       shape.fields.foreach(f => sb.append(s"    ${varDecl(f, false)}\n"))
     } else {
       sb.append(s"    val inst = new $fq()\n")
@@ -688,8 +658,6 @@ object ScalaCodeGenerator {
     writeOrder.zipWithIndex.foreach { case (f, i) =>
       val target = if (shape.isCase || shape.ctorArgs.nonEmpty || shape.factory.nonEmpty || shape.creatorArgs.nonEmpty || shape.builder.isDefined) ident(f.name) else s"inst.${ident(f.name)}"
       sb.append("    reader.getNextToken()\n")
-      // a generic plain setter takes the Any-substituted type: cast when it differs from
-      // the read's rendering (bare type params are already `Any`)
       val assignCast = if (!shape.isCase && generic && FieldKind.containsTypeParam(f.kind)) {
         val w = widenToAny(f.kind)
         if (w != scalaTypeName(f.kind)) s".asInstanceOf[$w]" else ""
@@ -718,7 +686,6 @@ object ScalaCodeGenerator {
     sb.append("  }\n}\n\n")
   }
 
-  /** Array format always serializes every property in index order — no omit conditions. */
   private def arrayWriteBody(sb: StringBuilder, shape: CaseClassShape, delegateIndex: Map[String, Int]): Unit = {
     val writeOrder = shape.fields.sortBy(f => if (f.index != -1) f.index else Int.MaxValue)
     if (writeOrder.nonEmpty) {
@@ -729,8 +696,6 @@ object ScalaCodeGenerator {
       sb.append(s"      writeSep(); ${writeValue(f, delegateIndex)}\n")
     }
   }
-
-  // ---- dual format FormatConverters ----
 
   private def emitObjectFormatConverter(sb: StringBuilder, shape: CaseClassShape, fq: String, delegates: Seq[FieldKind], delegateIndex: Map[String, Int], generic: Boolean = false): Unit = {
     if (generic) {
@@ -779,12 +744,6 @@ object ScalaCodeGenerator {
     sb.append("}\n\n")
   }
 
-  /**
-   * Generic format-converter preamble — everything a per-manifest converter resolves from
-   * `actualTypes` at construction: the erased-Custom cast helper, the primitive-array
-   * reflective construction, the delegate readers/writers and the companion-default
-   * closures. Shared by the object and the array format converters.
-   */
   private def emitGenericConverterPreamble(sb: StringBuilder, shape: CaseClassShape, fq: String, delegates: Seq[FieldKind]): Unit = {
     val targs = shape.typeParameters.map(_ => "_").mkString(", ")
       if (shape.fields.exists(f => f.kind.isInstanceOf[FieldKind.Custom] && f.kind.asInstanceOf[FieldKind.Custom].erased))
@@ -877,10 +836,6 @@ object ScalaCodeGenerator {
     case _ => false
   }
 
-  /**
-   * The end-of-object mandatory check, reproducing the runtime analyzer's aggregated
-   * message ("Mandatory propert[y|ies] (a, b) not found ...") with position context.
-   */
   private def emitMandatoryCheck(mandatoryFields: Seq[FieldShape], sb: StringBuilder): Unit = {
     if (mandatoryFields.isEmpty) return
     sb.append(s"    if (${mandatoryFields.map(f => s"!__seen_${f.name}").mkString(" || ")}) {\n")
@@ -906,20 +861,12 @@ object ScalaCodeGenerator {
     case m: FieldKind.Map2 => s"Generics.makeParameterizedType(classOf[scala.collection.immutable.Map[_,_]], ${javaTypeExpr(m.key)}, ${javaTypeExpr(m.value)})"
     case a: FieldKind.ArrayOf =>
       if (FieldKind.containsTypeParam(a))
-        // per-manifest element: ArrayAnalyzer consumes both the Class and the
-        // GenericArrayType manifests makeArrayType produces
         s"Generics.makeArrayType(${javaTypeExpr(a.element)})"
       else s"classOf[${scalaTypeName(a)}]"
     case d: FieldKind.Delegate => s"classOf[${d.scalaType}]"
     case _ => sys.error(s"not a delegate type: $kind")
   }
 
-  /**
-   * Scala type name for delegate casts and var declarations. Type-parameter-touched kinds
-   * widen: bare `T` becomes `Any`; containers become existentials (`List[_]`, …) — they
-   * accept the skolemized member types on the write side; `Any` substitutions are used
-   * for construction casts (see widenToAny).
-   */
   private def scalaTypeName(kind: FieldKind): String = kind match {
     case FieldKind.Inline(s) => s.scalaType
     case FieldKind.TypeParam(_) => "Any"
@@ -955,12 +902,9 @@ object ScalaCodeGenerator {
   private def widenToAny(kind: FieldKind): String = FieldKind.widen(kind)
 
   private def varDecl(f: FieldShape, generic: Boolean): String = f.kind match {
-    // the converter's JSON_DEFAULT outranks the companion default getter — Java's
-    // Context.getDefault checks attr.converter.defaultValue first
     case cu: FieldKind.Custom if cu.defaultValue.isDefined && !generic =>
       s"var ${ident(f.name)}: ${cu.declaredType} = ${cu.defaultValue.get}"
     case _ => f.defaultGetter match {
-    // No ascription: the getter reference already carries the field's type.
     case Some(getter) if !generic => s"var ${ident(f.name)} = $getter"
     case Some(_) =>
       // generic class: the companion getter is polymorphic — scalac cannot resolve it from
@@ -986,10 +930,6 @@ object ScalaCodeGenerator {
     }
   }
 
-  /**
-   * Default value literal for nullable = false coercion (null maps to it in both
-   * directions); None when the field passes null through. Mirrors Java's InlinedConverters.
-   */
   private def nullDefaultLiteral(f: FieldShape): Option[String] =
     if (!isCoercing(f)) None
     else f.kind match {
@@ -1012,21 +952,17 @@ object ScalaCodeGenerator {
     case _ => false
   }
 
-  /** Reference-typed kinds can hold null; primitives cannot. */
   private def canBeNullKind(kind: FieldKind): Boolean = kind match {
     case _: FieldKind.Option => false
     case FieldKind.Inline(s) => !s.primitive
     case _ => true
   }
 
-  /** nullable = true and Option fields pass null through unchanged. */
   private def isPassthrough(f: FieldShape): Boolean = f.nullable.contains(true) || isOptionKind(f.kind)
 
-  /** Whether the field carries nullable = false and its kind has a default to coerce to. */
   private def isCoercing(f: FieldShape): Boolean =
     f.nullable.contains(false) && nullDefaultKind(f).isDefined
 
-  /** Strict (unset) bare fields: JSON null is a parsing error, null values fail writes. */
   private def isStrict(f: FieldShape): Boolean = !isPassthrough(f) && !isCoercing(f)
 
   private def nullDefaultKind(f: FieldShape): Option[FieldKind] = f.kind match {
@@ -1035,43 +971,30 @@ object ScalaCodeGenerator {
     case _ => None
   }
 
-  /** Strict fields reject JSON null with the runtime analyzer's message. */
   private def nullCheck(f: FieldShape): String =
     if (isStrict(f))
       s"""if (reader.wasNull()) throw reader.newParseErrorWith("Null value found for non-null attribute", "${f.name}"); """
     else ""
 
   private def readExpr(f: FieldShape, idx: Map[String, Int], bindMode: Boolean = false, target: String = ""): String = f.kind match {
-    // null coerces to the type default for nullable = false, otherwise passes through
     case FieldKind.Inline(s) =>
       if (s.nullCoalesce || (s.nullDefault.isDefined && isCoercing(f)))
         s"if (reader.wasNull()) ${nullDefaultLiteral(f).getOrElse("null")} else ${s.read}"
       else s.read
     case c: FieldKind.Custom =>
-      // the bind path delegates to the converter's binder with the current field
-      // value (Java's ConverterTemplate); the read path always reads
       if (bindMode && delegatesViaBinder(c)) converterBind(c, target) else converterRead(c)
     case _ => coalesceNull(f, s"delegateReader${idx(javaTypeExpr(f.kind))}.read(reader)")
   }
 
-  /** Converter references per member form: modern JSON_READER/JSON_WRITER members,
-   *  getJSON_READER/getJSON_WRITER accessors, or the legacy read/write methods
-   *  (the Java processor's declaration styles — ModelShape.ConverterForms). */
   private def converterRead(c: FieldKind.Custom): String = c.form match {
     case ConverterForms.Legacy => s"${c.converterFqcn}.read(reader)"
     case ConverterForms.Getter => s"${c.converterFqcn}.getJSON_READER.read(reader)"
     case _ => s"${c.converterFqcn}.JSON_READER.read(reader)"
   }
 
-  /** Whether the converter declares a well-formed binder member to delegate to. */
   private def delegatesViaBinder(c: FieldKind.Custom): Boolean =
     c.binder == ConverterForms.Modern || c.binder == ConverterForms.Getter || c.binder == ConverterForms.Legacy
 
-  /**
-   * Bind-path field expression: the converter's binder reuses the current field value
-   * (Java's ConverterTemplate: converter.bind(reader, instance.field)). The value may
-   * be null — the binder owns null handling (BindObject contract), exactly like Java.
-   */
   private def converterBind(c: FieldKind.Custom, target: String): String = c.binder match {
     case ConverterForms.Getter => s"${c.converterFqcn}.getJSON_BINDER.bind(reader, $target)"
     case ConverterForms.Legacy => s"${c.converterFqcn}.bind(reader, $target)"
@@ -1099,14 +1022,9 @@ object ScalaCodeGenerator {
   private def ident(name: String): String =
     if (ScalaKeywords.contains(name) || !name.matches("[a-zA-Z_][a-zA-Z0-9_]*")) s"`${name}`" else name
 
-  /**
-   * Constructor-argument emission: ctorArgs entries are property names (escaped) or ctor
-   * default literals ("0", "false", "null", …) which must stay verbatim.
-   */
   private def identCtorArg(shape: CaseClassShape, a: String): String =
     if (shape.fields.exists(_.name == a)) ident(a) else a
 
-  /** Wraps a read expression so JSON null yields the type default for nullable = false fields. */
   private def coalesceNull(f: FieldShape, expr: String): String =
     nullDefaultLiteral(f) match {
       case Some(d) => s"if (reader.wasNull()) $d else $expr"
@@ -1122,12 +1040,6 @@ object ScalaCodeGenerator {
     case _ => false
   }
 
-  /**
-   * Write expression with null handling: pass-through (nullable = true / Option) writes
-   * as-is; nullable = false writes the type default for null; strict bare reference
-   * fields fail serialization on null — the check sits inside the write branch, so
-   * minimal serialization skips nulls without erroring.
-   */
   private def writeValue(f: FieldShape, idx: Map[String, Int]): String = {
     val plain = f.kind match {
       case FieldKind.Inline(s) => s.write.replace("%s", s"instance.${ident(f.name)}")

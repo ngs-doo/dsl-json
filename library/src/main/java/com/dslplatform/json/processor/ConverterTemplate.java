@@ -11,6 +11,8 @@ import javax.lang.model.element.VariableElement;
 import javax.lang.model.type.*;
 import java.io.IOException;
 import java.io.Writer;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -499,88 +501,28 @@ class ConverterTemplate {
 		for (int i = 0; i < sortedAttributes.size(); i++) {
 			AttributeInfo attr = sortedAttributes.get(i);
 			if (!attr.canReadInput()) continue;
-			String sn = si.serializedNames.get(attr.id);
-			if (i > 0) {
-				code.append("\t\t\tif (reader.getNextToken() == '}') ");
-				checkMandatory(sortedAttributes, i);
-				code.append("\t\t\tif (reader.last() != ',') throw reader.newParseError(\"Expecting ',' for other mandatory properties\"); else reader.getNextToken();\n");
-			}
-			code.append("\t\t\tif (reader.fillNameWeakHash() != ").append(Integer.toString(calcWeakHash(sn != null ? sn : attr.id)));
-			code.append(" || !reader.wasLastName(name_").append(attr.name).append(")) { bindSlow(reader, instance, ");
-			code.append(Integer.toString(i)).append("); return; }\n");
-			code.append("\t\t\treader.getNextToken();\n");
-			processPropertyValue(attr, "\t", true, si.genericSignatures);
-		}
-		if (si.onUnknown == CompiledJson.Behavior.FAIL) {
-			if (si.discriminator.length() > 0 && !si.attributes.containsKey(si.discriminator)) {
-				code.append("\t\t\tif (reader.getNextToken() == '}') return;\n");
-				if (si.attributes.isEmpty()) {
-					code.append("\t\t\tif (reader.last() == '\"') {\n");
-				} else {
-					code.append("\t\t\tif (reader.last() == ',') {\n");
-					code.append("\t\t\t\treader.getNextToken();\n");
-				}
-				code.append("\t\t\t\treader.fillNameWeakHash();\n");
-				code.append("\t\t\t\tbindSlow(reader, instance, ").append(Integer.toString(sortedAttributes.size())).append(");\n");
-				code.append("\t\t\t\treturn;\n");
-				code.append("\t\t\t}\n");
-				code.append("\t\t\tthrow reader.newParseError(\"Expecting '}' for object end since unknown properties are not allowed on ");
-				code.append(className).append("\");\n");
-			} else {
-				code.append("\t\t\tif (reader.getNextToken() != '}') throw reader.newParseError(\"Expecting '}' for object end since unknown properties are not allowed on ");
-				code.append(className).append("\");\n");
-			}
-		} else {
-			boolean hasDiscriminator = si.discriminator.length() > 0 && !si.attributes.containsKey(si.discriminator) && si.attributes.isEmpty();
-			boolean hasProperties = !si.attributes.isEmpty();
-			if (hasDiscriminator) {
-				code.append("\t\t\tif (reader.last() == '\"') {\n");
-			} else {
-				if (hasProperties) {
-					code.append("\t\t\tif (reader.getNextToken() != '}') {\n");
-					code.append("\t\t\t\tif (reader.last() == ',') {\n");
-					code.append("\t\t\t\t\treader.getNextToken();\n");
-				} else {
-					code.append("\t\t\tif (reader.last() != '\"') throw reader.newParseError(\"Expecting '}' for object end or '\\\"' for attribute start\");\n");
-					code.append("\t\t\treader.fillNameWeakHash();\n");
-					code.append("\t\t\tbindSlow(reader, instance, 0);\n");
-				}
-			}
-			if (hasDiscriminator || hasProperties) {
-				code.append("\t\t\t\t\treader.fillNameWeakHash();\n");
-				code.append("\t\t\t\t\tbindSlow(reader, instance, ").append(Integer.toString(sortedAttributes.size())).append(");\n");
-				code.append("\t\t\t\t}\n");
-				code.append("\t\t\t\tif (reader.last() != '}') throw reader.newParseError(\"Expecting '}' for object end\");\n");
-				if (!hasDiscriminator) {
-					code.append("\t\t\t}\n");
-				}
-			}
-		}
-		code.append("\t\t}\n");
-		code.append("\t\tprivate void bindSlow(final com.dslplatform.json.JsonReader reader, final ");
-		code.append(className).append(" instance, int index) throws java.io.IOException {\n");
-		for (int i = 0; i < sortedAttributes.size(); i++) {
-			AttributeInfo attr = sortedAttributes.get(i);
-			if (!attr.canReadInput()) continue;
 			boolean nonPrimitive = attr.typeName.equals(Analysis.objectName(attr.typeName));
 			if (attr.mandatory || attr.notNull && nonPrimitive) {
-				code.append("\t\t\tboolean __detected_").append(attr.name).append("__ = index > ").append(Integer.toString(i)).append(";\n");
+				code.append("\t\t\tboolean __detected_").append(attr.name).append("__ = false;\n");
 			}
 		}
-		code.append("\t\t\tswitch(reader.getLastHash()) {\n");
-		handleSwitch(si, "\t\t\t", true);
-		code.append("\t\t\t}\n");
 		if (sortedAttributes.isEmpty()) {
+			code.append("\t\t\tswitch(reader.fillName()) {\n");
+			handleSwitch(si, "\t\t\t", true);
+			code.append("\t\t\t}\n");
 			code.append("\t\t}\n");
 			code.append("\t}\n");
 			return;
 		}
-		code.append("\t\t\twhile (reader.last() == ','){\n");
-		code.append("\t\t\t\treader.getNextToken();\n");
+		// one switch emitted once inside a do/while (was: duplicated for first key + comma loop); operation order unchanged
+		code.append("\t\t\tboolean __first__ = true;\n");
+		code.append("\t\t\tdo {\n");
+		code.append("\t\t\t\tif (!__first__) reader.getNextToken();\n");
 		code.append("\t\t\t\tswitch(reader.fillName()) {\n");
 		handleSwitch(si, "\t\t\t\t", true);
 		code.append("\t\t\t\t}\n");
-		code.append("\t\t\t}\n");
+		code.append("\t\t\t\t__first__ = false;\n");
+		code.append("\t\t\t} while (reader.last() == ',');\n");
 		code.append("\t\t\tif (reader.last() != '}') throw reader.newParseError(\"Expecting '}' for object end\");\n");
 		for (AttributeInfo attr : sortedAttributes) {
 			if (!attr.canReadInput()) continue;
@@ -639,15 +581,14 @@ class ConverterTemplate {
 		checkMandatory(sortedAttributes, "\t\t\t\t");
 		returnInstance("\t\t\t\t", si, className);
 		code.append("\t\t\t}\n");
-		code.append("\t\t\tswitch(reader.fillName()) {\n");
-		handleSwitch(si, "\t\t\t", false);
-		code.append("\t\t\t}\n");
-		code.append("\t\t\twhile (reader.last() == ','){\n");
-		code.append("\t\t\t\treader.getNextToken();\n");
+		code.append("\t\t\tboolean __first__ = true;\n");
+		code.append("\t\t\tdo {\n");
+		code.append("\t\t\t\tif (!__first__) reader.getNextToken();\n");
 		code.append("\t\t\t\tswitch(reader.fillName()) {\n");
 		handleSwitch(si, "\t\t\t\t", false);
 		code.append("\t\t\t\t}\n");
-		code.append("\t\t\t}\n");
+		code.append("\t\t\t\t__first__ = false;\n");
+		code.append("\t\t\t} while (reader.last() == ',');\n");
 		code.append("\t\t\tif (reader.last() != '}') throw reader.newParseError(\"Expecting '}' for object end\");\n");
 		checkMandatory(sortedAttributes, "\t\t\t");
 		returnInstance("\t\t\t", si, className);
@@ -660,12 +601,19 @@ class ConverterTemplate {
 	}
 
 	private static String charArrayBody(final String value) {
-		final StringBuilder sb = new StringBuilder(value.length() * 3);
-		for (int i = 0; i < value.length(); i++) {
+		// UTF-8 bytes: printable ASCII stays as char literals (unchanged output for
+		// existing models), everything else becomes an explicit byte literal
+		final byte[] bytes = value.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+		final StringBuilder sb = new StringBuilder(bytes.length * 6);
+		for (int i = 0; i < bytes.length; i++) {
 			if (i > 0) sb.append(", ");
-			final char c = value.charAt(i);
-			if (c == '\\' || c == '\'') sb.append('\\');
-			sb.append('\'').append(c).append('\'');
+			final int b = bytes[i] & 0xff;
+			if (b >= 0x20 && b < 0x7f) {
+				if (b == '\\' || b == '\'') sb.append('\\');
+				sb.append('\'').append((char) b).append('\'');
+			} else {
+				sb.append("(byte)0x").append(Integer.toHexString(b));
+			}
 		}
 		return sb.toString();
 	}
@@ -1010,31 +958,19 @@ class ConverterTemplate {
 	}
 
 	private void handleSwitch(StructInfo si, String alignment, boolean useInstance) throws IOException {
+		// case labels are grouped by hash: names sharing an FNV hash get one label with exact-name
+		// verification — duplicate hashes are never an error and never emit duplicate case labels
+		final LinkedHashMap<Integer, LinkedHashMap<AttributeInfo, List<String>>> groups = new LinkedHashMap<Integer, LinkedHashMap<AttributeInfo, List<String>>>();
 		for (AttributeInfo attr : si.attributes.values()) {
 			if (!attr.canReadInput()) continue;
-			String name = si.propertyName(attr);
-			code.append(alignment).append("\tcase ").append(Integer.toString(StructInfo.calcHash(name))).append(":\n");
+			addSwitchCase(groups, StructInfo.calcHash(si.propertyName(attr)), attr, si.propertyName(attr));
 			for (String an : attr.alternativeNames) {
-				code.append(alignment).append("\tcase ").append(Integer.toString(StructInfo.calcHash(an))).append(":\n");
+				addSwitchCase(groups, StructInfo.calcHash(an), attr, an);
 			}
-			if (attr.fullMatch) {
-				code.append(alignment).append("\t\tif (!reader.wasLastName(name_").append(attr.name).append(")) {\n");
-				if (si.onUnknown == CompiledJson.Behavior.FAIL) {
-					code.append(alignment).append("\t\tthrow reader.newParseErrorWith(\"Unknown property detected\", reader.getLastName().length() + 3, \"\", \"Unknown property detected\", reader.getLastName(), \"\");\n");
-				} else {
-					code.append(alignment).append("\t\treader.getNextToken(); reader.skip(); break;\n");
-				}
-				code.append(alignment).append("\t\t}\n");
-			}
-			boolean nonPrimitive = attr.typeName.equals(Analysis.objectName(attr.typeName));
-			String defaultValue = context.getDefault(attr);
-			if (attr.mandatory || attr.notNull && nonPrimitive && (useInstance || "null".equals(defaultValue) || context.isObjectInstance(attr))) {
-				code.append(alignment).append("\t\t__detected_").append(attr.name).append("__ = true;\n");
-			}
-			code.append(alignment).append("\t\treader.getNextToken();\n");
-			processPropertyValue(attr, alignment, useInstance, si.genericSignatures);
-			code.append(alignment).append("\t\treader.getNextToken();\n");
-			code.append(alignment).append("\t\tbreak;\n");
+		}
+		for (Map.Entry<Integer, LinkedHashMap<AttributeInfo, List<String>>> group : groups.entrySet()) {
+			code.append(alignment).append("\tcase ").append(Integer.toString(group.getKey())).append(":\n");
+			emitSwitchGroup(si, alignment, useInstance, group.getValue());
 		}
 		if (si.discriminator.length() > 0 && !si.attributes.containsKey(si.discriminator)) {
 			code.append(alignment).append("\tcase ").append(Integer.toString(StructInfo.calcHash(si.discriminator))).append(":\n");
@@ -1059,6 +995,101 @@ class ConverterTemplate {
 			code.append(alignment).append("\t\treader.getNextToken();\n");
 			code.append(alignment).append("\t\treader.skip();\n");
 		}
+	}
+
+	private static void addSwitchCase(
+			final Map<Integer, LinkedHashMap<AttributeInfo, List<String>>> groups,
+			final int hash, final AttributeInfo attr, final String name) {
+		LinkedHashMap<AttributeInfo, List<String>> attrs = groups.get(hash);
+		if (attrs == null) {
+			attrs = new LinkedHashMap<AttributeInfo, List<String>>();
+			groups.put(hash, attrs);
+		}
+		List<String> names = attrs.get(attr);
+		if (names == null) {
+			names = new ArrayList<String>();
+			attrs.put(attr, names);
+		}
+		if (!names.contains(name)) names.add(name);
+	}
+
+	private void emitSwitchGroup(StructInfo si, String alignment, boolean useInstance, LinkedHashMap<AttributeInfo, List<String>> attrs) throws IOException {
+		final Map.Entry<AttributeInfo, List<String>> entry = attrs.entrySet().iterator().next();
+		if (attrs.size() == 1 && entry.getValue().size() == 1) {
+			if (!entry.getKey().fullMatch) {
+				emitSwitchCaseBody(si, alignment, useInstance, entry.getKey(), true);
+				return;
+			}
+			// hashMatch = false on a single name: the traditional verified shape
+			code.append(alignment).append("\t\tif (!reader.wasLastName(name_").append(entry.getKey().name).append(")) {\n");
+			if (si.onUnknown == CompiledJson.Behavior.FAIL) {
+				code.append(alignment).append("\t\tthrow reader.newParseErrorWith(\"Unknown property detected\", reader.getLastName().length() + 3, \"\", \"Unknown property detected\", reader.getLastName(), \"\");\n");
+			} else {
+				code.append(alignment).append("\t\treader.getNextToken(); reader.skip(); break;\n");
+			}
+			code.append(alignment).append("\t\t}\n");
+			emitSwitchCaseBody(si, alignment, useInstance, entry.getKey(), true);
+			return;
+		}
+		if (attrs.size() == 1) {
+			code.append(alignment).append("\t\tif (").append(switchNameConditions(entry.getValue())).append(") {\n");
+			emitSwitchCaseBody(si, alignment + "\t\t", useInstance, entry.getKey(), true);
+			code.append(alignment).append("\t\t} else {\n");
+			emitSwitchUnknown(si, alignment + "\t\t", true);
+			code.append(alignment).append("\t\t}\n");
+			return;
+		}
+		boolean first = true;
+		for (Map.Entry<AttributeInfo, List<String>> e : attrs.entrySet()) {
+			code.append(alignment).append(first ? "\t\tif (" : "\t\t} else if (").append(switchNameConditions(e.getValue())).append(") {\n");
+			emitSwitchCaseBody(si, alignment + "\t\t", useInstance, e.getKey(), true);
+			first = false;
+		}
+		code.append(alignment).append("\t\t} else {\n");
+		emitSwitchUnknown(si, alignment + "\t\t", true);
+		code.append(alignment).append("\t\t}\n");
+	}
+
+	private void emitSwitchCaseBody(StructInfo si, String alignment, boolean useInstance, AttributeInfo attr, boolean withBreak) throws IOException {
+		boolean nonPrimitive = attr.typeName.equals(Analysis.objectName(attr.typeName));
+		String defaultValue = context.getDefault(attr);
+		if (attr.mandatory || attr.notNull && nonPrimitive && (useInstance || "null".equals(defaultValue) || context.isObjectInstance(attr))) {
+			code.append(alignment).append("\t\t__detected_").append(attr.name).append("__ = true;\n");
+		}
+		code.append(alignment).append("\t\treader.getNextToken();\n");
+		processPropertyValue(attr, alignment, useInstance, si.genericSignatures);
+		code.append(alignment).append("\t\treader.getNextToken();\n");
+		if (withBreak) code.append(alignment).append("\t\tbreak;\n");
+	}
+
+	private void emitSwitchUnknown(StructInfo si, String alignment, boolean withBreak) throws IOException {
+		if (si.onUnknown == CompiledJson.Behavior.FAIL) {
+			code.append(alignment).append("String lastName = reader.getLastName();\n");
+			code.append(alignment).append("throw reader.newParseErrorWith(\"Unknown property detected\", lastName.length() + 3, \"\", \"Unknown property detected\", lastName, \"\");\n");
+		} else {
+			code.append(alignment).append("reader.getNextToken();\n");
+			code.append(alignment).append("reader.skip();\n");
+			if (withBreak) code.append(alignment).append("break;\n");
+		}
+	}
+
+	private static String switchNameConditions(final List<String> names) {
+		final StringBuilder sb = new StringBuilder();
+		for (int i = 0; i < names.size(); i++) {
+			if (i > 0) sb.append(" || ");
+			sb.append("reader.wasLastName(\"").append(switchNameLiteral(names.get(i))).append("\")");
+		}
+		return sb.toString();
+	}
+
+	private static String switchNameLiteral(final String name) {
+		final StringBuilder sb = new StringBuilder(name.length() + 2);
+		for (int i = 0; i < name.length(); i++) {
+			final char c = name.charAt(i);
+			if (c == '"' || c == '\\') sb.append('\\');
+			sb.append(c);
+		}
+		return sb.toString();
 	}
 
 	private void processPropertyValue(
@@ -1165,13 +1196,5 @@ class ConverterTemplate {
 			}
 			code.append(assignmentEnding);
 		}
-	}
-
-	private static int calcWeakHash(String name) {
-		int hash = 0;
-		for (int i = 0; i < name.length(); i++) {
-			hash += (byte) name.charAt(i);
-		}
-		return hash;
 	}
 }

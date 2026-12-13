@@ -401,7 +401,7 @@ public class ReaderTest {
 			reader.fillNameWeakHash();
 			Assert.fail("Expecting exception");
 		} catch (ParsingException ex) {
-			Assert.assertEquals("Unexpected end of JSON input", ex.getMessage());
+			Assert.assertTrue(ex.getMessage().startsWith("JSON string was not closed with a double quote"));
 		}
 		reader = dslJson.newReader().process(new ByteArrayInputStream(bytes));
 		reader.startObject();
@@ -410,7 +410,7 @@ public class ReaderTest {
 			reader.fillNameWeakHash();
 			Assert.fail("Expecting exception");
 		} catch (ParsingException ex) {
-			Assert.assertEquals("Unexpected end of JSON input", ex.getMessage());
+			Assert.assertTrue(ex.getMessage().startsWith("JSON string was not closed with a double quote"));
 		}
 	}
 }

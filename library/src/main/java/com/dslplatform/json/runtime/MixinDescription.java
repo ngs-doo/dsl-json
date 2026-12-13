@@ -102,7 +102,7 @@ public final class MixinDescription<T> implements JsonWriter.WriteObject<T>, Jso
 		final int hash = reader.calcHash();
 		for (final FormatDescription<T> od : descriptions) {
 			if (od.objectFormat == null || od.typeHash != hash) continue;
-			if (exactMatch && !reader.wasLastName(od.typeName)) continue;
+			if (!reader.wasLastName(od.typeName)) continue;
 			final FormatConverter<T> ofd = od.objectFormat;
 			if (reader.getNextToken() == JsonWriter.COMMA) {
 				reader.getNextToken();
@@ -120,7 +120,7 @@ public final class MixinDescription<T> implements JsonWriter.WriteObject<T>, Jso
 		final int hash = reader.calcHash();
 		for (final FormatDescription<T> od : descriptions) {
 			if (od.arrayFormat == null || od.typeHash != hash) continue;
-			if (exactMatch && !reader.wasLastName(od.typeName)) continue;
+			if (!reader.wasLastName(od.typeName)) continue;
 			final FormatConverter<T> afd = od.arrayFormat;
 			if (reader.getNextToken() == JsonWriter.COMMA) {
 				return afd.readContent(reader);

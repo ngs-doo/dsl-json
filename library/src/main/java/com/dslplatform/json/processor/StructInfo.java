@@ -244,10 +244,15 @@ public class StructInfo {
 		return attribute.id;
 	}
 
+	/**
+	 * FNV-1a-32 over the UTF-8 bytes of the name — must match JsonReader.calcHash, which
+	 * hashes the raw (UTF-8) bytes of the key on the wire.
+	 */
 	public static int calcHash(String name) {
+		final byte[] bytes = name.getBytes(java.nio.charset.StandardCharsets.UTF_8);
 		long hash = 0x811c9dc5;
-		for (int i = 0; i < name.length(); i++) {
-			byte b = (byte) name.charAt(i);
+		for (int i = 0; i < bytes.length; i++) {
+			byte b = bytes[i];
 			hash ^= b;
 			hash *= 0x1000193;
 		}
@@ -255,9 +260,10 @@ public class StructInfo {
 	}
 
 	public static int calcWeakHash(String name) {
+		final byte[] bytes = name.getBytes(java.nio.charset.StandardCharsets.UTF_8);
 		int hash = 0;
-		for (int i = 0; i < name.length(); i++) {
-			byte b = (byte) name.charAt(i);
+		for (int i = 0; i < bytes.length; i++) {
+			byte b = bytes[i];
 			hash += b;
 		}
 		return hash;
@@ -280,6 +286,7 @@ public class StructInfo {
 		return sb.toString();
 	}
 
+	@Deprecated
 	public boolean checkHashCollision() {
 		boolean hasAliases = false;
 		boolean hasDuplicates = false;

@@ -35,6 +35,7 @@ object ScalaClassAnalyzer {
   val Binder: DslJson.ConverterFactory[JsonReader.BindObject[_]] = (manifest: JavaType, dslJson: DslJson[_]) => {
     manifest match {
       case cl: Class[_] =>
+        // re-analyzing would clobber the registered reader/writer
         if (dslJson.getRegisteredDecoders.contains(manifest)) {
           dslJson.tryFindReader(manifest) match {
             case b: JsonReader.BindObject[_] => b
@@ -410,7 +411,7 @@ object ScalaClassAnalyzer {
             manifest,
             defArgs,
             new Settings.Function[Array[AnyRef], AnyRef] {
-              override def apply(args: Array[AnyRef]): AnyRef = ctor.newInstance(args:_*)
+              override def apply(args: Array[AnyRef]): AnyRef = ctor.newInstance(args: _*)
             },
             writeProps,
             readProps,
@@ -479,7 +480,7 @@ object ScalaClassAnalyzer {
       if (it.isPublic && !it.name.toString.contains("$")) {
         if (types.contains(it.typeSignature)) {
           Some(it.name.toString.trim -> it.typeSignature)
-        } else if(types.contains(it.typeSignature.resultType)) {
+        } else if (types.contains(it.typeSignature.resultType)) {
           Some(it.name.toString.trim -> it.typeSignature.resultType)
         } else None
       } else None
@@ -549,7 +550,7 @@ object ScalaClassAnalyzer {
             manifest,
             defArgs,
             new Settings.Function[Array[AnyRef], AnyRef] {
-              override def apply(args: Array[AnyRef]): AnyRef = factoryMethod.invoke(companion, args:_*)
+              override def apply(args: Array[AnyRef]): AnyRef = factoryMethod.invoke(companion, args: _*)
             },
             writeProps,
             readProps,
@@ -666,6 +667,7 @@ object ScalaClassAnalyzer {
       case "scala.collection.mutable.Map" => Some(scala.collection.mutable.Map.empty)
       case _ => None
     }
+
     t match {
       case c: Class[_] => fromClass(c)
       case pt: ParameterizedType => fromClass(pt.getRawType.asInstanceOf[Class[_]])

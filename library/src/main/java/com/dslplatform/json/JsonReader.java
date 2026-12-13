@@ -867,33 +867,33 @@ public final class JsonReader<TContext> {
 		long hash = 0x811c9dc5;
 		if (stream != null) {
 			while (ci < readLimit) {
-				byte b = buffer[ci];
-				if (b == '\\') {
-					if (ci == readLimit - 1) {
-						return calcHashAndCopyName(hash, ci);
-					}
-					b = buffer[++ci];
-				} else if (b == '"') {
+				final byte b = buffer[ci];
+				if (b == '"') {
 					break;
+				}
+				if (b == '\\') {
+				// escaped keys hash the DECODED name: "\role" is CR+"ole" per spec, never "role"
+					return scanDecodedName(false);
 				}
 				ci++;
 				hash ^= b;
 				hash *= 0x1000193;
 			}
 			if (ci >= readLimit) {
-				return calcHashAndCopyName(hash, ci);
+				return scanDecodedName(false);
 			}
 			nameEnd = currentIndex = ci + 1;
 		} else {
-			//TODO: use length instead!? this will read data after used buffer size
-			while (ci < buffer.length) {
-				byte b = buffer[ci++];
-				if (b == '\\') {
-					if (ci == buffer.length) throw newParseError("Expecting '\"' for attribute name end");
-					b = buffer[ci++];
-				} else if (b == '"') {
+			while (ci < length) {
+				final byte b = buffer[ci];
+				if (b == '"') {
+					ci++;
 					break;
 				}
+				if (b == '\\') {
+					return scanDecodedName(false);
+				}
+				ci++;
 				hash ^= b;
 				hash *= 0x1000193;
 			}
@@ -909,32 +909,31 @@ public final class JsonReader<TContext> {
 		int hash = 0;
 		if (stream != null) {
 			while (ci < readLimit) {
-				byte b = buffer[ci];
-				if (b == '\\') {
-					if (ci == readLimit - 1) {
-						return calcWeakHashAndCopyName(hash, ci);
-					}
-					b = buffer[++ci];
-				} else if (b == '"') {
+				final byte b = buffer[ci];
+				if (b == '"') {
 					break;
+				}
+				if (b == '\\') {
+					return scanDecodedName(true);
 				}
 				ci++;
 				hash += b;
 			}
 			if (ci >= readLimit) {
-				return calcWeakHashAndCopyName(hash, ci);
+				return scanDecodedName(true);
 			}
 			nameEnd = currentIndex = ci + 1;
 		} else {
-			//TODO: use length instead!? this will read data after used buffer size
-			while (ci < buffer.length) {
-				byte b = buffer[ci++];
-				if (b == '\\') {
-					if (ci == buffer.length) throw newParseError("Expecting '\"' for attribute name end");
-					b = buffer[ci++];
-				} else if (b == '"') {
+			while (ci < length) {
+				final byte b = buffer[ci];
+				if (b == '"') {
+					ci++;
 					break;
 				}
+				if (b == '\\') {
+					return scanDecodedName(true);
+				}
+				ci++;
 				hash += b;
 			}
 			nameEnd = currentIndex = ci;
@@ -943,91 +942,106 @@ public final class JsonReader<TContext> {
 	}
 
 	public final int getLastHash() {
+		if (nameEnd == -1) {
+			// decoded name lives in chars[] — recompute the same hash the scan produced
+			return (int) hashCharsUtf8(lastNameLen);
+		}
 		long hash = 0x811c9dc5;
-		if (stream != null && nameEnd == -1) {
-			int i = 0;
-			while (i < lastNameLen) {
-				final byte b = (byte)chars[i++];
-				hash ^= b;
-				hash *= 0x1000193;
-			}
-		} else {
-			int i = tokenStart;
-			int end = nameEnd - 1;
-			while (i < end) {
-				final byte b = buffer[i++];
-				hash ^= b;
-				hash *= 0x1000193;
-			}
+		int i = tokenStart;
+		int end = nameEnd - 1;
+		while (i < end) {
+			final byte b = buffer[i++];
+			hash ^= b;
+			hash *= 0x1000193;
 		}
 		return (int)hash;
 	}
 
 	private int lastNameLen;
 
-	private int calcHashAndCopyName(long hash, int ci) throws IOException {
-		int soFar = ci - tokenStart;
-		long startPosition = currentPosition - soFar;
-		while (chars.length < soFar) {
-			chars = Arrays.copyOf(chars, chars.length * 2);
-		}
-		int i = 0;
-		for (; i < soFar; i++) {
-			chars[i] = (char) buffer[i + tokenStart];
-		}
-		currentIndex = ci;
-		do {
-			byte b = read();
-			if (b == '\\') {
-				b = read();
-			} else if (b == '"') {
-				nameEnd = -1;
-				lastNameLen = i;
-				return (int) hash;
-			}
-			if (i == chars.length) {
-				chars = Arrays.copyOf(chars, chars.length * 2);
-			}
-			chars[i++] = (char) b;
-			hash ^= b;
-			hash *= 0x1000193;
-		} while (!isEndOfStream());
-		//TODO: check offset
-		throw newParseErrorAt("JSON string was not closed with a double quote", (int)startPosition);
+	private int scanDecodedName(final boolean weak) throws IOException {
+		nameEnd = -1;
+		preserveName = false;
+		final int len = parseString();
+		lastNameLen = len;
+		return weak ? weakHashCharsUtf8(len) : (int) hashCharsUtf8(len);
 	}
 
-	private int calcWeakHashAndCopyName(int hash, int ci) throws IOException {
-		int soFar = ci - tokenStart;
-		long startPosition = currentPosition - soFar;
-		while (chars.length < soFar) {
-			chars = Arrays.copyOf(chars, chars.length * 2);
-		}
+	private long hashCharsUtf8(final int len) {
+		long hash = 0x811c9dc5L;
+		final char[] c = chars;
 		int i = 0;
-		for (; i < soFar; i++) {
-			chars[i] = (char) buffer[i + tokenStart];
+		while (i < len) {
+			int ch = c[i];
+			i++;
+			int cp = ch;
+			if (ch >= 0xD800 && ch < 0xDC00 && i < len && c[i] >= 0xDC00 && c[i] < 0xE000) {
+				cp = Character.toCodePoint((char) ch, c[i]);
+				i++;
+			}
+			if (cp < 0x80) {
+				hash ^= cp;
+				hash *= 0x1000193L;
+			} else if (cp < 0x800) {
+				hash ^= (byte) (0xC0 | (cp >> 6));
+				hash *= 0x1000193L;
+				hash ^= (byte) (0x80 | (cp & 0x3F));
+				hash *= 0x1000193L;
+			} else if (cp < 0x10000) {
+				hash ^= (byte) (0xE0 | (cp >> 12));
+				hash *= 0x1000193L;
+				hash ^= (byte) (0x80 | ((cp >> 6) & 0x3F));
+				hash *= 0x1000193L;
+				hash ^= (byte) (0x80 | (cp & 0x3F));
+				hash *= 0x1000193L;
+			} else {
+				hash ^= (byte) (0xF0 | (cp >> 18));
+				hash *= 0x1000193L;
+				hash ^= (byte) (0x80 | ((cp >> 12) & 0x3F));
+				hash *= 0x1000193L;
+				hash ^= (byte) (0x80 | ((cp >> 6) & 0x3F));
+				hash *= 0x1000193L;
+				hash ^= (byte) (0x80 | (cp & 0x3F));
+				hash *= 0x1000193L;
+			}
 		}
-		currentIndex = ci;
-		do {
-			byte b = read();
-			if (b == '\\') {
-				b = read();
-			} else if (b == '"') {
-				nameEnd = -1;
-				lastNameLen = i;
-				return hash;
+		return hash;
+	}
+
+	private int weakHashCharsUtf8(final int len) {
+		int hash = 0;
+		final char[] c = chars;
+		int i = 0;
+		while (i < len) {
+			int ch = c[i];
+			i++;
+			int cp = ch;
+			if (ch >= 0xD800 && ch < 0xDC00 && i < len && c[i] >= 0xDC00 && c[i] < 0xE000) {
+				cp = Character.toCodePoint((char) ch, c[i]);
+				i++;
 			}
-			if (i == chars.length) {
-				chars = Arrays.copyOf(chars, chars.length * 2);
+			if (cp < 0x80) {
+				hash += cp;
+			} else if (cp < 0x800) {
+				hash += (byte) (0xC0 | (cp >> 6));
+				hash += (byte) (0x80 | (cp & 0x3F));
+			} else if (cp < 0x10000) {
+				hash += (byte) (0xE0 | (cp >> 12));
+				hash += (byte) (0x80 | ((cp >> 6) & 0x3F));
+				hash += (byte) (0x80 | (cp & 0x3F));
+			} else {
+				hash += (byte) (0xF0 | (cp >> 18));
+				hash += (byte) (0x80 | ((cp >> 12) & 0x3F));
+				hash += (byte) (0x80 | ((cp >> 6) & 0x3F));
+				hash += (byte) (0x80 | (cp & 0x3F));
 			}
-			chars[i++] = (char) b;
-			hash += b;
-		} while (!isEndOfStream());
-		//TODO: check offset
-		throw newParseErrorAt("JSON string was not closed with a double quote", (int)startPosition);
+		}
+		return hash;
 	}
 
 	public final boolean wasLastName(final String name) {
-		if (stream != null && nameEnd == -1) {
+		// NOT stream-guarded on purpose: nameEnd == -1 occurs in buffer mode too (scanDecodedName)
+		if (nameEnd == -1) {
 			if (name.length() != lastNameLen) {
 				return false;
 			}
@@ -1051,7 +1065,8 @@ public final class JsonReader<TContext> {
 	}
 
 	public final boolean wasLastName(final byte[] name) {
-		if (stream != null && nameEnd == -1) {
+		// NOT stream-guarded on purpose: nameEnd == -1 occurs in buffer mode too (scanDecodedName)
+		if (nameEnd == -1) {
 			if (name.length != lastNameLen) {
 				return false;
 			}
@@ -1074,7 +1089,8 @@ public final class JsonReader<TContext> {
 	}
 
 	public final String getLastName() throws IOException {
-		if (stream != null && nameEnd == -1) {
+		// NOT stream-guarded on purpose: nameEnd == -1 occurs in buffer mode too (scanDecodedName)
+		if (nameEnd == -1) {
 			return new String(chars, 0, lastNameLen);
 		}
 		return new String(buffer, tokenStart, nameEnd - tokenStart - 1, "UTF-8");
