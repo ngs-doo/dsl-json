@@ -87,6 +87,8 @@ public final class JsonReader<TContext> {
 	protected final UnknownNumberParsing unknownNumbers;
 	protected final int maxNumberDigits;
 	private final int maxStringBuffer;
+	private final int maxNestingDepth;
+	private int nestingDepth;
 
 	private JsonReader(
 			final char[] tmp,
@@ -99,7 +101,8 @@ public final class JsonReader<TContext> {
 			final ErrorInfo errorInfo,
 			final UnknownNumberParsing unknownNumbers,
 			final int maxNumberDigits,
-			final int maxStringBuffer) {
+			final int maxStringBuffer,
+			final int maxNestingDepth) {
 		this.tmp = tmp;
 		this.buffer = buffer;
 		this.length = length;
@@ -113,6 +116,7 @@ public final class JsonReader<TContext> {
 		this.unknownNumbers = unknownNumbers;
 		this.maxNumberDigits = maxNumberDigits;
 		this.maxStringBuffer = maxStringBuffer;
+		this.maxNestingDepth = maxNestingDepth;
 		this.originalBuffer = buffer;
 		this.originalBufferLenWithExtraSpace = bufferLenWithExtraSpace;
 	}
@@ -128,8 +132,9 @@ public final class JsonReader<TContext> {
 			final ErrorInfo errorInfo,
 			final UnknownNumberParsing unknownNumbers,
 			final int maxNumberDigits,
-			final int maxStringBuffer) {
-		this(tmp, buffer, length, context, keyCache, valuesCache, typeLookup, errorInfo, unknownNumbers, maxNumberDigits, maxStringBuffer);
+			final int maxStringBuffer,
+			final int maxNestingDepth) {
+		this(tmp, buffer, length, context, keyCache, valuesCache, typeLookup, errorInfo, unknownNumbers, maxNumberDigits, maxStringBuffer, maxNestingDepth);
 		if (tmp == null) {
 			throw new IllegalArgumentException("tmp buffer provided as null.");
 		}
@@ -432,6 +437,29 @@ public final class JsonReader<TContext> {
 		error.append(" ");
 		positionDescription(positionOffset, error);
 		return ParsingException.create(error.toString(), withStackTrace());
+	}
+
+	/**
+	 * Enter a nested array or object during deserialization.
+	 * Increments the current nesting depth and throws a {@link ParsingException}
+	 * when the configured maximum nesting depth would be exceeded.
+	 * Must be paired with {@link #exitNesting()} in a finally block.
+	 *
+	 * @throws ParsingException when maximum nesting depth is exceeded
+	 */
+	public final void enterNesting() throws ParsingException {
+		if (nestingDepth >= maxNestingDepth) {
+			throw newParseErrorWith("Maximum nesting depth limit exceeded", maxNestingDepth);
+		}
+		nestingDepth++;
+	}
+
+	/**
+	 * Leave a nested array or object during deserialization.
+	 * Must be called after {@link #enterNesting()}.
+	 */
+	public final void exitNesting() {
+		nestingDepth--;
 	}
 
 	public final int getTokenStart() {

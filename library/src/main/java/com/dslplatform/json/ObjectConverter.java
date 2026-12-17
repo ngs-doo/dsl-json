@@ -101,32 +101,42 @@ public abstract class ObjectConverter {
 
 	public static ArrayList<Object> deserializeList(final JsonReader reader) throws IOException {
 		if (reader.last() != '[') throw reader.newParseError("Expecting '[' for list start");
-		byte nextToken = reader.getNextToken();
-		if (nextToken == ']') return new ArrayList<Object>(0);
-		final ArrayList<Object> res = new ArrayList<Object>(4);
-		res.add(deserializeObject(reader));
-		while ((nextToken = reader.getNextToken()) == ',') {
-			reader.getNextToken();
+		reader.enterNesting();
+		try {
+			byte nextToken = reader.getNextToken();
+			if (nextToken == ']') return new ArrayList<Object>(0);
+			final ArrayList<Object> res = new ArrayList<Object>(4);
 			res.add(deserializeObject(reader));
+			while ((nextToken = reader.getNextToken()) == ',') {
+				reader.getNextToken();
+				res.add(deserializeObject(reader));
+			}
+			if (nextToken != ']') throw reader.newParseError("Expecting ']' for list end");
+			return res;
+		} finally {
+			reader.exitNesting();
 		}
-		if (nextToken != ']') throw reader.newParseError("Expecting ']' for list end");
-		return res;
 	}
 
 	public static LinkedHashMap<String, Object> deserializeMap(final JsonReader reader) throws IOException {
 		if (reader.last() != '{') throw reader.newParseError("Expecting '{' for map start");
-		byte nextToken = reader.getNextToken();
-		if (nextToken == '}') return new LinkedHashMap<String, Object>(0);
-		final LinkedHashMap<String, Object> res = new LinkedHashMap<String, Object>();
-		String key = reader.readKey();
-		res.put(key, deserializeObject(reader));
-		while ((nextToken = reader.getNextToken()) == ',') {
-			reader.getNextToken();
-			key = reader.readKey();
+		reader.enterNesting();
+		try {
+			byte nextToken = reader.getNextToken();
+			if (nextToken == '}') return new LinkedHashMap<String, Object>(0);
+			final LinkedHashMap<String, Object> res = new LinkedHashMap<String, Object>();
+			String key = reader.readKey();
 			res.put(key, deserializeObject(reader));
+			while ((nextToken = reader.getNextToken()) == ',') {
+				reader.getNextToken();
+				key = reader.readKey();
+				res.put(key, deserializeObject(reader));
+			}
+			if (nextToken != '}') throw reader.newParseError("Expecting '}' for map end");
+			return res;
+		} finally {
+			reader.exitNesting();
 		}
-		if (nextToken != '}') throw reader.newParseError("Expecting '}' for map end");
-		return res;
 	}
 
 	@SuppressWarnings("unchecked")

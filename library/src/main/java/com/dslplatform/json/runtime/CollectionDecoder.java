@@ -41,15 +41,20 @@ public final class CollectionDecoder<E, T extends Collection<E>> implements Json
 		} catch (Exception e) {
 			throw new ConfigurationException("Unable to create a new instance of " + manifest, e);
 		}
-		if (reader.getNextToken() == ']') return instance;
-		instance.add(decoder.read(reader));
-		while (reader.getNextToken() == ','){
-			reader.getNextToken();
+		reader.enterNesting();
+		try {
+			if (reader.getNextToken() == ']') return instance;
 			instance.add(decoder.read(reader));
+			while (reader.getNextToken() == ','){
+				reader.getNextToken();
+				instance.add(decoder.read(reader));
+			}
+			if (reader.last() != ']') {
+				throw reader.newParseError("Expecting ']' for collection end");
+			}
+			return instance;
+		} finally {
+			reader.exitNesting();
 		}
-		if (reader.last() != ']') {
-			throw reader.newParseError("Expecting ']' for collection end");
-		}
-		return instance;
 	}
 }
