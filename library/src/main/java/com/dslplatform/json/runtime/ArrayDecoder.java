@@ -25,14 +25,19 @@ public final class ArrayDecoder<T> implements JsonReader.ReadObject<T[]> {
 	public T[] read(final JsonReader reader) throws IOException {
 		if (reader.wasNull()) return null;
 		if (reader.last() != '[') throw reader.newParseError("Expecting '[' for array start");
-		if (reader.getNextToken() == ']') return emptyInstance;
-		final ArrayList<T> list = new ArrayList<>(4);
-		list.add(decoder.read(reader));
-		while (reader.getNextToken() == ','){
-			reader.getNextToken();
+		reader.enterNesting();
+		try {
+			if (reader.getNextToken() == ']') return emptyInstance;
+			final ArrayList<T> list = new ArrayList<>(4);
 			list.add(decoder.read(reader));
+			while (reader.getNextToken() == ','){
+				reader.getNextToken();
+				list.add(decoder.read(reader));
+			}
+			if (reader.last() != ']') throw reader.newParseError("Expecting ']' for array end");
+			return list.toArray(emptyInstance);
+		} finally {
+			reader.exitNesting();
 		}
-		if (reader.last() != ']') throw reader.newParseError("Expecting ']' for array end");
-		return list.toArray(emptyInstance);
 	}
 }
