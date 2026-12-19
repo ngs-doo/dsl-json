@@ -84,6 +84,21 @@ class ClassWithObjectTest extends Specification with ScalaCheck {
       m.service === serv
     }
   }
+  "constructor defaults found on the companion" >> {
+    val settings = new DslJson.Settings[Service]().withContext(serv).creatorMarker(classOf[JsonbCreator], true).includeServiceLoader()
+    implicit val dslJson = new DslJson[Service](settings)
+    "absent parameters take the aux-ctor defaults" >> {
+      // the default getters live on the companion, not on the class — the lookup has to find them there
+      val m = dslJson.decode[CTorCompanionDefaults]("{}".getBytes(StandardCharsets.UTF_8))
+      m.i === 5
+      m.s === "unknown"
+    }
+    "explicit values win" >> {
+      val m = dslJson.decode[CTorCompanionDefaults]("""{"i":7}""".getBytes(StandardCharsets.UTF_8))
+      m.i === 7
+      m.s === "unknown"
+    }
+  }
   "alternative name lookup" >> {
     val ld = LocalDate.of(2020, 12, 29)
     "serialize vals" >> {
@@ -149,6 +164,15 @@ class MarkedCtorWithDeps private(private var _i: Int, private var _s: String, va
     this(i, s, service)
   }
 }
+class CTorCompanionDefaults private(var _s: String, var _i: Int) {
+  def i: Int = _i
+  def i_=(v: Int): Unit = { _i = v }
+  def s: String = _s
+  def s_=(v: String): Unit = { _s = v }
+  @JsonbCreator
+  private def this(i: Int = 5, s: String = "unknown") = this(s, i)
+}
+
 class MarkedFactoryWithDeps private(var _i: Int, var _s: String, val service: Service) {
   def i: Int = _i
   def i_=(v: Int): Unit = { _i = v }

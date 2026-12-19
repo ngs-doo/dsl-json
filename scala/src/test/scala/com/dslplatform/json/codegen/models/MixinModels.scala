@@ -1,6 +1,6 @@
 package com.dslplatform.json.codegen.models
 
-import com.dslplatform.json.CompiledJson
+import com.dslplatform.json.{CompiledJson, JsonAttribute}
 
 // mixin wiring: annotated trait + implementations; consumers hold the abstract type
 @CompiledJson
@@ -111,3 +111,10 @@ case object TToken
 // ARRAY format on a case object is rejected (OBJECT only)
 @CompiledJson(formats = Array(CompiledJson.Format.ARRAY))
 case object TTokenArr
+
+// special characters in property names, escaped into the literal and into the JSON output
+@CompiledJson
+case class TSpecialNames(
+  @JsonAttribute(name = "q\"uote") q: Int = 0,
+  @JsonAttribute(name = "back\\slash", alternativeNames = Array("alt\"na\"me")) alt: String = ""
+)

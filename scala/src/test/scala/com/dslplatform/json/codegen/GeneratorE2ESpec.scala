@@ -20,14 +20,33 @@ class GeneratorE2ESpec extends Specification {
   private def testClassesDir: File =
     new File(classOf[models.TAll].getProtectionDomain.getCodeSource.getLocation.toURI)
 
+  /**
+   * The shared models exercise the external-annotation paths (Jackson wire names, ignores and
+   * creators) — every family defaults to OFF (runtime parity), so the generation runs here opt
+   * in. The defaults themselves are pinned by GeneratorUnitSpec.
+   */
+  private val scanAll = Array("--jackson=true", "--jsonb=true", "--gson=true")
+
+  /** Set by the generation harness — the generated sources and the `--services` output of that run */
+  private var generatedSources: File = _
+  private var serviceFile: File = _
+
+  /** A generated converter source from the harness run, by file name. */
+  private def generatedSource(name: String): String = {
+    val f = listScala(generatedSources).find(_.getName == name).getOrElse(sys.error(s"no generated source $name"))
+    new String(Files.readAllBytes(f.toPath), StandardCharsets.UTF_8)
+  }
+
   private lazy val (json, jsonOmitDefaults, jsonAllowArrays, jsonJavaEnums, jsonRuntime) = {
     val tmp = Files.createTempDirectory("dsljson-codegen-e2e").toFile
     val genDir = new File(tmp, "gen")
     val genClasses = new File(tmp, "gen-classes")
     genDir.mkdirs()
     genClasses.mkdirs()
+    generatedSources = genDir
+    serviceFile = new File(tmp, "services")
 
-    Main.main(Array(genDir.getAbsolutePath, testClassesDir.getAbsolutePath))
+    Main.main(Array(genDir.getAbsolutePath, testClassesDir.getAbsolutePath, "--services=" + serviceFile.getAbsolutePath) ++ scanAll)
 
     val sources = listScala(genDir)
     sources must not be empty
@@ -698,6 +717,104 @@ class GeneratorE2ESpec extends Specification {
       json.tryFindReader(classOf[models.TDualArrayFirst]).getClass.getSimpleName must_=== "FormatDescription"
     }
 
+    "round-trip wire names carrying special characters" >> {
+      // escaped into the literal and into the JSON output
+      val js = """{"q\"uote":1,"back\\slash":"x"}"""
+      val sn: models.TSpecialNames = json.deserialize(classOf[models.TSpecialNames], js.getBytes(StandardCharsets.UTF_8), js.length)
+      sn.q must_=== 1
+      sn.alt must_=== "x"
+      val os = new java.io.ByteArrayOutputStream()
+      json.serialize(sn, os)
+      new String(os.toByteArray(), StandardCharsets.UTF_8) must_=== js
+      // an alternative name with a quote dispatches too
+      val js2 = """{"alt\"na\"me":"y"}"""
+      val sn2: models.TSpecialNames = json.deserialize(classOf[models.TSpecialNames], js2.getBytes(StandardCharsets.UTF_8), js2.length)
+      sn2.alt must_=== "y"
+    }
+
+    "discover referenced unannotated types by default and honour the annotation-usage modes" >> {
+      // IMPLICIT is the default: the referenced type gets a converter, and it is the one in use
+      listScala(generatedSources).map(_.getName) must contain("_TReferencedPlain_DslJsonConverter.scala")
+      json.tryFindReader(classOf[models.TReferencedPlain]).getClass.getSimpleName must_=== "TReferencedPlainReader"
+      val holder = new models.TRefHolder(new models.TReferencedPlain(1), List(new models.TReferencedPlain(2)))
+      val os = new java.io.ByteArrayOutputStream()
+      json.serialize(holder, os)
+      val js = new String(os.toByteArray(), StandardCharsets.UTF_8)
+      js must contain("\"a\":1")
+      js must contain("\"a\":2")
+      json.deserialize(classOf[models.TRefHolder], os.toByteArray(), os.size()) must_=== holder
+
+      // EXPLICIT: a reference to an unannotated type fails generation (Java's EXPLICIT)
+      val tmp = Files.createTempDirectory("dsljson-usage").toFile
+      val gen = new File(tmp, "gen"); gen.mkdirs()
+      def run(mode: String): (Boolean, String) = {
+        val out = new java.io.ByteArrayOutputStream
+        val err = new java.io.ByteArrayOutputStream
+        val threw = Console.withOut(new java.io.PrintStream(out)) {
+          Console.withErr(new java.io.PrintStream(err)) {
+            try { Main.main(Array(gen.getAbsolutePath, testClassesDir.getAbsolutePath, s"--annotation=$mode") ++ scanAll); false }
+            catch { case _: RuntimeException => true }
+          }
+        }
+        (threw, new String(out.toByteArray(), "UTF-8") + new String(err.toByteArray(), "UTF-8"))
+      }
+      val (exploded, explLog) = run("EXPLICIT")
+      exploded must beTrue
+      explLog must contain("Annotation usage is EXPLICIT")
+      explLog must contain("TReferencedPlain")
+      // NON_JAVA_OR_SCALA: a JDK type with no converter of its own fails instead of skipping
+      val (nonJava, nonJavaLog) = run("NON_JAVA_OR_SCALA")
+      nonJava must beTrue
+      nonJavaLog must contain("Annotation usage is NON_JAVA_OR_SCALA")
+      nonJavaLog must contain("java.io.File")
+      // an invalid mode is rejected outright
+      val invalid = Console.withErr(new java.io.PrintStream(new java.io.ByteArrayOutputStream)) {
+        try { Main.main(Array(gen.getAbsolutePath, testClassesDir.getAbsolutePath, "--annotation=NOPE")); false }
+        catch { case e: RuntimeException => e.getMessage }
+      }
+      invalid.toString must contain("invalid --annotation value")
+    }
+
+    "round-trip Iterator properties" >> {
+      json.tryFindReader(classOf[models.TIteratorField]).getClass.getSimpleName must_=== "TIteratorFieldReader"
+      val os = new java.io.ByteArrayOutputStream()
+      json.serialize(new models.TIteratorField(Iterator(1, 2), Some(Iterator("a"))), os)
+      val js = new String(os.toByteArray(), StandardCharsets.UTF_8)
+      js must contain("\"items\":[1,2]")
+      js must contain("\"names\":[\"a\"]")
+      // the decoded value is a one-shot iterator, so compare the materialized form
+      val back: models.TIteratorField = json.deserialize(classOf[models.TIteratorField], os.toByteArray(), os.size())
+      back.items.toList must_=== List(1, 2)
+      back.names.map(_.toList) must beSome(List("a"))
+    }
+
+    "round-trip tuples through the generated converters" >> {
+      // scala.TupleN is a case class, so a tuple field is a nested delegate whose type expression
+      // resolves to the runtime's ScalaTupleAnalyzer — ARRAY (positional) wire format
+      json.tryFindReader(classOf[models.TTupleField]).getClass.getSimpleName must_=== "TTupleFieldReader"
+      val t = new models.TTupleField((1, "x"), (2, "y", true), (None, List("a")), Some((3, "z")))
+      val os = new java.io.ByteArrayOutputStream()
+      json.serialize(t, os)
+      val js = new String(os.toByteArray(), StandardCharsets.UTF_8)
+      js must_=== """{"p":[1,"x"],"t3":[2,"y",true],"nested":[null,["a"]],"opt":[3,"z"]}"""
+      json.deserialize(classOf[models.TTupleField], os.toByteArray(), os.size()) must_=== t
+      // runtime analysis of the same model produces the same bytes — the two paths interoperate
+      val os2 = new java.io.ByteArrayOutputStream()
+      jsonRuntime.serialize(t, os2)
+      new String(os2.toByteArray(), StandardCharsets.UTF_8) must_=== js
+      // the runtime builds the existential element lazily, so the converter is gated on an Object
+      // converter existing — bare settings have none, the runtime chain does
+      json.tryFindReader(classOf[models.TTupleAny]).getClass.getSimpleName must not contain "TTupleAnyReader"
+      jsonRuntime.tryFindReader(classOf[models.TTupleAny]).getClass.getSimpleName must_=== "TTupleAnyReader"
+      val anyTuple = new models.TTupleAny((7, 1))
+      val os3 = new java.io.ByteArrayOutputStream()
+      jsonRuntime.serialize(anyTuple, os3)
+      new String(os3.toByteArray(), StandardCharsets.UTF_8) must_=== """{"p":[7,1]}"""
+      val anyBack: models.TTupleAny = jsonRuntime.deserialize(classOf[models.TTupleAny], os3.toByteArray(), os3.size())
+      anyBack.p._1 must_=== 7
+      anyBack.p._2 must_=== 1
+    }
+
     "fall back to runtime for invalid class options" >> {
       json.tryFindReader(classOf[models.TExplicitBad]).getClass.getSimpleName must not contain "TExplicitBadReader"
       json.tryFindReader(classOf[models.TArrayDupIndex]).getClass.getSimpleName must not contain "TArrayDupIndexReader"
@@ -708,6 +825,76 @@ class GeneratorE2ESpec extends Specification {
       val os = new java.io.ByteArrayOutputStream()
       json.serialize(new models.TExplicitBad(1, "x"), os)
       new String(os.toByteArray(), StandardCharsets.UTF_8) must contain("\"a\":1")
+    }
+
+    "generate converters for recursive shapes" >> {
+      // the recursive field is a lazy delegate: resolving it during the converter's own configure
+      // would hit the external-converter re-entrancy guard
+      json.tryFindReader(classOf[models.TRecursiveNode]).getClass.getSimpleName must_=== "TRecursiveNodeReader"
+      json.tryFindWriter(classOf[models.TRecursiveNode]).getClass.getSimpleName must_=== "TRecursiveNodeWriter"
+      json.tryFindReader(classOf[models.TMutualA]).getClass.getSimpleName must_=== "TMutualAReader"
+      json.tryFindReader(classOf[models.TMutualB]).getClass.getSimpleName must_=== "TMutualBReader"
+      // the emitted reader resolves the recursive delegate lazily, not at configure time
+      val src = generatedSource("_TRecursiveNode_DslJsonConverter.scala")
+      src must contain("private lazy val delegateReader0: ReadObject[Option[com.dslplatform.json.codegen.models.TRecursiveNode]]")
+      val configure = src.substring(src.indexOf("override def configure"), src.indexOf("class TRecursiveNodeReader"))
+      configure must not contain "tryFindReader"
+
+      val node = new models.TRecursiveNode(1, Some(new models.TRecursiveNode(2, Some(new models.TRecursiveNode(3, None)))))
+      val os = new java.io.ByteArrayOutputStream()
+      json.serialize(node, os)
+      val js = new String(os.toByteArray(), StandardCharsets.UTF_8)
+      js must contain("\"value\":1")
+      js must contain("\"next\"")
+      js must contain("\"value\":3")
+      val back: models.TRecursiveNode = json.deserialize(classOf[models.TRecursiveNode], os.toByteArray(), os.size())
+      back must_=== node
+      // mutual recursion across two generated converters
+      val a = new models.TMutualA(Some(new models.TMutualB(Some(new models.TMutualA(None)))))
+      val os2 = new java.io.ByteArrayOutputStream()
+      json.serialize(a, os2)
+      val back2: models.TMutualA = json.deserialize(classOf[models.TMutualA], os2.toByteArray(), os2.size())
+      back2 must_=== a
+      // and the runtime analyzers still serve the same shapes (settings without codegen)
+      val os3 = new java.io.ByteArrayOutputStream()
+      jsonRuntime.serialize(node, os3)
+      val back3: models.TRecursiveNode = jsonRuntime.deserialize(classOf[models.TRecursiveNode], os3.toByteArray(), os3.size())
+      back3 must_=== node
+      // plain (non-case) class recursion: generated, with the bindable reader and lazy delegates
+      json.tryFindReader(classOf[models.TPlainRecursive]).getClass.getSimpleName must_=== "TPlainRecursiveReader"
+      val pr = new models.TPlainRecursive
+      pr.v = 1
+      pr.next = new models.TPlainRecursive
+      pr.next.v = 2
+      val os5 = new java.io.ByteArrayOutputStream()
+      json.serialize(pr, os5)
+      new String(os5.toByteArray(), StandardCharsets.UTF_8) must contain("\"v\":1")
+      val prBack: models.TPlainRecursive = json.deserialize(classOf[models.TPlainRecursive], os5.toByteArray(), os5.size())
+      prBack.v must_=== 1
+      prBack.next.v must_=== 2
+      prBack.next.next must beNull
+      // both formats: the nested FormatConverter classes carry the lazy delegate as well
+      val dualSrc = generatedSource("_TRecursiveDual_DslJsonConverter.scala")
+      dualSrc must contain("private lazy val delegateReader0: ReadObject[Option[com.dslplatform.json.codegen.models.TRecursiveDual]]")
+      val dualNode = new models.TRecursiveDual(1, Some(new models.TRecursiveDual(2, None)))
+      val osDual = new java.io.ByteArrayOutputStream()
+      json.serialize(dualNode, osDual)
+      val dualBack: models.TRecursiveDual = json.deserialize(classOf[models.TRecursiveDual], osDual.toByteArray(), osDual.size())
+      dualBack must_=== dualNode
+      // the array format reads positionally, through the same lazy delegate
+      val osArr = new java.io.ByteArrayOutputStream()
+      jsonAllowArrays.serialize(dualNode, osArr)
+      val arrBack: models.TRecursiveDual = jsonAllowArrays.deserialize(classOf[models.TRecursiveDual], osArr.toByteArray(), osArr.size())
+      arrBack must_=== dualNode
+      // generic recursion: per-manifest converters, the lazy delegate resolved through actualTypes
+      implicit val jg: DslJson[_] = json
+      val dj = new DslJsonScala(jg)
+      val g = new models.TRecursiveGen[Int](Some(1), Some(new models.TRecursiveGen[Int](Some(2), None)))
+      val os4 = new java.io.ByteArrayOutputStream()
+      dj.encode(g, os4)
+      new String(os4.toByteArray(), StandardCharsets.UTF_8) must contain("\"value\":1")
+      val back4 = dj.decode[models.TRecursiveGen[Int]](os4.toByteArray)
+      back4 must_=== g
     }
 
     "fail on unknown properties with onUnknown=FAIL" >> {
@@ -724,6 +911,26 @@ class GeneratorE2ESpec extends Specification {
       val ctrlJson = """{"i":1,"l":0,"d":0.0,"b":false,"s":"s","o":null,"oi":null,"n":{"a":0},"zzz":2}"""
       val ctrl: models.TAll = json.deserialize(classOf[models.TAll], ctrlJson.getBytes(StandardCharsets.UTF_8), ctrlJson.length)
       ctrl.i must_=== 1
+    }
+
+    "dispatch properties by hash and verify the name on demand" >> {
+      // n3307663 and n519524 collide under FNV-1a-32: the generated reader dispatches on the
+      // hash, so the colliding name binds by default (no fullMatch) and is
+      // rejected once the property asks for an exact match
+      val collision = """{"n519524":1}"""
+      val on: models.TFullMatchOn = json.deserialize(classOf[models.TFullMatchOn], collision.getBytes(StandardCharsets.UTF_8), collision.length)
+      on.n3307663 must_=== 1
+      val off: models.TFullMatchOff = json.deserialize(classOf[models.TFullMatchOff], collision.getBytes(StandardCharsets.UTF_8), collision.length)
+      off.n3307663 must_=== 7
+      // the declared name still binds with the option on
+      val exact = """{"n3307663":3}"""
+      val bound: models.TFullMatchOff = json.deserialize(classOf[models.TFullMatchOff], exact.getBytes(StandardCharsets.UTF_8), exact.length)
+      bound.n3307663 must_=== 3
+      // onUnknown = FAIL turns the rejected collision into a parse error
+      parseError(classOf[models.TFullMatchOffFail], collision) must contain("Unknown property detected")
+      // the real name is accepted there too
+      val okFail: models.TFullMatchOffFail = json.deserialize(classOf[models.TFullMatchOffFail], exact.getBytes(StandardCharsets.UTF_8), exact.length)
+      okFail.n3307663 must_=== 3
     }
 
     "apply objectFormatPolicy overrides" >> {
@@ -959,6 +1166,19 @@ class GeneratorE2ESpec extends Specification {
       // nullable = false on a no-default type (nested) behaves as unset — strict
       parseError(classOf[models.TNullableNested], "{\"inner\":null}") must contain("Null value found for non-null attribute: 'inner'")
       serializeError(new models.TNullableNested(null)) must contain("Property 'inner' is not allowed to be null")
+
+      // nullable = true on a nested class with a generated converter: JSON null passes through
+      // (a generated reader would reject it) and a null field writes as null
+      val nestedRef = new String("{\"inner\":null}".getBytes(StandardCharsets.UTF_8))
+      val nr: models.TNullableNestedRef = json.deserialize(classOf[models.TNullableNestedRef], nestedRef.getBytes(StandardCharsets.UTF_8), nestedRef.length)
+      nr.inner must beNull
+      val osN = new java.io.ByteArrayOutputStream()
+      json.serialize(models.TNullableNestedRef(null), osN)
+      new String(osN.toByteArray(), StandardCharsets.UTF_8) must_=== """{"inner":null}"""
+      // and a value still round-trips
+      val osN2 = new java.io.ByteArrayOutputStream()
+      json.serialize(new models.TNullableNestedRef(new models.TInner(3)), osN2)
+      new String(osN2.toByteArray(), StandardCharsets.UTF_8) must_=== """{"inner":{"a":3}}"""
     }
 
     "applies constructor defaults and infers mandatory for parameters without them" >> {
@@ -987,7 +1207,7 @@ class GeneratorE2ESpec extends Specification {
       d4 must_=== new models.TInnerHolder.TInnerDef(9, "iy")
     }
 
-    "resolves open delegate types and rejects unregistered ones" >> {
+    "resolves open delegate types; unregistered ones fail on first use" >> {
       json.tryFindReader(classOf[models.TDelegateType]).getClass.getSimpleName must_=== "TDelegateTypeReader"
 
       val d = java.time.LocalDate.of(2024, 3, 15)
@@ -998,9 +1218,12 @@ class GeneratorE2ESpec extends Specification {
       val back: models.TDelegateType = json.deserialize(classOf[models.TDelegateType], js.getBytes(StandardCharsets.UTF_8), js.length)
       back.when must_=== d
 
-      // java.io.File has no converter — the probe rejected the class at generation time,
-      // and runtime reflection cannot handle it either
-      json.tryFindReader(classOf[models.TUnresolvable]) must beNull
+      // java.io.File has no converter — the converter generates with the field kept as a
+      // lazy runtime delegate (Java parity): the class resolves; touching the field fails,
+      // because nothing can provide a File converter
+      json.tryFindReader(classOf[models.TUnresolvable]).getClass.getSimpleName must_=== "TUnresolvableReader"
+      val unres = """{"f":{}}"""
+      json.deserialize(classOf[models.TUnresolvable], unres.getBytes(StandardCharsets.UTF_8), unres.length) must throwAn[Exception]
     }
 
     "minify and customize property names" >> {
@@ -1427,12 +1650,26 @@ class GeneratorE2ESpec extends Specification {
       back must_=== new models.TEnumHolder("x", java.time.DayOfWeek.MONDAY, models.TStatus.ACTIVE, models.TNamedStatus.OK)
     }
 
+    "lists every generated converter in the service file" >> {
+      // one Configuration per emitted converter, names matching the emitted sources
+      val file = new File(serviceFile, "META-INF/services/com.dslplatform.json.Configuration")
+      file.exists must beTrue
+      val lines = scala.io.Source.fromFile(file, "UTF-8").getLines().filter(_.nonEmpty).toList
+      lines must not be empty
+      lines must contain("com.dslplatform.json.codegen.models._TAll_DslJsonConverter")
+      // nothing stale, nothing invented, no converter left unlisted
+      val sources = listScala(generatedSources).map(_.getAbsolutePath).toSet
+      val unresolved = lines.filterNot(name => sources.exists(_.endsWith(name.replace('.', File.separatorChar) + ".scala")))
+      unresolved must beEmpty
+      lines.length must_=== sources.count(_.endsWith("_DslJsonConverter.scala"))
+    }
+
     "skip @CompiledJson Java enums instead of extracting them" >> {
       // the scan must not choke on an annotated enum and must not emit a converter for it —
       // Java enums are served by the runtime EnumAnalyzer baseline or by the Java annotation
       // processor (which does emit enum converters), never by this codegen
       val tmp = Files.createTempDirectory("dsljson-enum-guard").toFile
-      Main.main(Array(tmp.getAbsolutePath, testClassesDir.getAbsolutePath))
+      Main.main(Array(tmp.getAbsolutePath, testClassesDir.getAbsolutePath) ++ scanAll)
       val generated = listScala(tmp).map(_.getName)
       generated.exists(_.contains("TJavaAnnotatedEnum")) must beFalse
       // generation continued past the enum

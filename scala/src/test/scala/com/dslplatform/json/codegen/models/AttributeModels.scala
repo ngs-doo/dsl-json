@@ -268,6 +268,14 @@ case class TAssoc(
   @JsonAttribute(converter = classOf[ReversedString], nullable = true) explicit: String = null
 )
 
+// a converter target inside a wrapper: the wrapped field is read through a runtime delegate
+// (OptionAnalyzer), so generation only emits the target's type lookup expression — the target
+// itself must be resolvable at runtime (analyzer or a registered converter)
+@CompiledJson
+case class TAssocWrapped(
+  wrapped: Option[JsonbTarget] = None
+)
+
 // the Java converter declaration forms: legacy read/write methods and getJSON_READER/
 // getJSON_WRITER accessors (the converters are the Java classes in src/test/java) —
 // the generator validates them and emits references through the declared members

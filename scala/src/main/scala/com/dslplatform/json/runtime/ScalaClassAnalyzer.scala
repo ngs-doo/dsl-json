@@ -346,6 +346,14 @@ object ScalaClassAnalyzer {
     val genericMappings = GenericsMapper.create(manifest, raw)
     val genericsByName = mappingByName(genericMappings)
     val defaults = tpe.companion.members.filter(_.name.toString.startsWith("$lessinit$greater$default$"))
+    // ctor default getters live on the companion as instance methods (scalac numbers them by
+    // the declaring ctor's parameter position — for an aux ctor that is its own, not the
+    // primary's); the class may only carry static forwarders, so the companion copy comes first
+    lazy val companionModule: Option[(Class[_], AnyRef)] =
+      try {
+        val mod = Class.forName(raw.getName + "$", false, raw.getClassLoader)
+        Some((mod, mod.getField("MODULE$").get(null)))
+      } catch { case _: Throwable => None }
     val types = params.map(_.typeSignature).toSet
     val sameTypes = tpe.members.filter { it =>
       it.isPublic && !it.name.toString.contains("$") &&
@@ -355,8 +363,13 @@ object ScalaClassAnalyzer {
     val arguments = params.zipWithIndex.flatMap { case (p, i) =>
       val defMethod = defaults.find(_.name.toString.endsWith("$" + (i + 1))).flatMap { d =>
         val name = d.name.toString
-        raw.getDeclaredMethods.find(_.getName == name).map { m =>
-          () => m.invoke(null)
+        val fromCompanion = companionModule.flatMap { case (mod, instance) =>
+          mod.getDeclaredMethods.find(_.getName == name).map(_ -> instance)
+        }
+        val fromClass = raw.getDeclaredMethods.find(_.getName == name).map(_ -> null)
+        fromCompanion.orElse(fromClass).map { case (m, target) =>
+          if (!Modifier.isPublic(m.getModifiers)) m.setAccessible(true)
+          () => m.invoke(target)
         }
       }
       val pType = p.typeSignature

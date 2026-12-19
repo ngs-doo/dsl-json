@@ -16,7 +16,9 @@ import scala.reflect.runtime.universe.runtimeMirror
 class GeneratorDiagnosticsSpec extends Specification {
   private val mirror = runtimeMirror(getClass.getClassLoader)
 
-  private def shapeOf(cls: Class[_]) = ModelShape.extract(mirror, cls)
+  // every family scanned: the diagnostics below are written against models that carry
+  // external annotations (@JacksonInject, @JsonCreator), and the scan defaults are off
+  private def shapeOf(cls: Class[_]) = ModelShape.extract(mirror, cls, scan = ScanOptions.All)
 
   private def stderrOf(block: => Any): String = {
     val buf = new java.io.ByteArrayOutputStream
@@ -34,9 +36,6 @@ class GeneratorDiagnosticsSpec extends Specification {
         classOf[models.TGenPlainArr[_]] -> "array of a type parameter",
         classOf[models.TBuilderMissingMethod] -> "have no fluent builder method",
         classOf[models.TBuilderWrongReturn] -> "Skipping over method 'a'",
-        classOf[models.TRecursiveNode] -> "recursive nested reference",
-        classOf[models.TMutualA] -> "recursive nested reference",
-        classOf[models.TMutualB] -> "recursive nested reference",
         classOf[models.TCreatorPrivateCtor] -> "@JsonCreator constructor is not accessible")
       val results = expected.map { case (cls, fragment) =>
         val name = cls.getSimpleName
@@ -126,6 +125,95 @@ class GeneratorDiagnosticsSpec extends Specification {
       new String(errOut2.toByteArray, "UTF-8") must contain("unknown-types=ERROR")
     }
 
+    "fail hard for inaccessible @JsonCreator members" >> {
+      // the same in-process harness: the failing models are compiled against a temp dir
+      // so they never enter the shared test classes. Java reports an error for both
+      // shapes ("Constructor/Factory method ... is annotated with @JsonCreator, but
+      // it's not accessible.") — @CompiledJson classes must fail the same way here
+      import scala.tools.nsc.{Global, Settings}
+      val tmp = java.nio.file.Files.createTempDirectory("dsljson-diagcreators").toFile
+      val srcDir = new java.io.File(tmp, "src"); val outDir = new java.io.File(tmp, "classes"); val genDir = new java.io.File(tmp, "gen")
+      Seq(srcDir, outDir, genDir).foreach(_.mkdirs())
+      val src = new java.io.File(srcDir, "TCreators.scala")
+      java.nio.file.Files.write(src.toPath, ("""package errmodel2
+        |import com.dslplatform.json.CompiledJson
+        |import com.fasterxml.jackson.annotation.JsonCreator
+        |@CompiledJson
+        |class TFctPrivate(val a: String)
+        |object TFctPrivate {
+        |  @JsonCreator private def make(a: String): TFctPrivate = new TFctPrivate(a)
+        |}
+        |@CompiledJson
+        |class TCtorPrivate(val a: Int) {
+        |  @JsonCreator private def this(b: String) = this(b.length)
+        |}
+        |""".stripMargin).getBytes("UTF-8"))
+      val settings = new Settings
+      settings.classpath.value = sys.props("java.class.path")
+      settings.outputDirs.setSingleOutput(outDir.getAbsolutePath)
+      val global = new Global(settings)
+      val run = new global.Run
+      run.compile(List(src.getAbsolutePath))
+      global.reporter.hasErrors must beFalse
+      val out = new java.io.ByteArrayOutputStream
+      val errMsg = Console.withOut(new java.io.PrintStream(out)) {
+        try { Main.main(Array("--jackson=true", genDir.getAbsolutePath, outDir.getAbsolutePath)); "" }
+        catch { case e: RuntimeException => e.getMessage }
+      }
+      errMsg must contain("2 error(s)")
+      val text = new String(out.toByteArray, "UTF-8")
+      text must contain("factory method 'make' is not accessible from generated code")
+      text must contain("the @JsonCreator constructor is not accessible from generated code")
+    }
+
+    "skip ignore-listed classes entirely and keep the rest" >> {
+      // the same in-process harness: the would-hard-fail model is compiled against a temp
+      // dir so it never enters the shared test classes. The ignore list filters a class
+      // before extraction — its hard error never fires, a class referencing it keeps the
+      // field as a runtime-resolved delegate, and the runtime analyzers stay free to serve it
+      import scala.tools.nsc.{Global, Settings}
+      val tmp = java.nio.file.Files.createTempDirectory("dsljson-diagignore").toFile
+      val srcDir = new java.io.File(tmp, "src"); val outDir = new java.io.File(tmp, "classes"); val genDir = new java.io.File(tmp, "gen")
+      Seq(srcDir, outDir, genDir).foreach(_.mkdirs())
+      val src = new java.io.File(srcDir, "TIgnore.scala")
+      java.nio.file.Files.write(src.toPath, ("""package errmodel3
+        |import com.dslplatform.json.CompiledJson
+        |import com.fasterxml.jackson.annotation.JsonCreator
+        |@CompiledJson
+        |class TIgnoredCtor(val a: Int) {
+        |  @JsonCreator private def this(b: String) = this(b.length)
+        |}
+        |@CompiledJson
+        |case class TIgnoredHolder(x: String, ref: TIgnoredCtor)
+        |@CompiledJson
+        |case class TKeep(b: String)
+        |""".stripMargin).getBytes("UTF-8"))
+      val settings = new Settings
+      settings.classpath.value = sys.props("java.class.path")
+      settings.outputDirs.setSingleOutput(outDir.getAbsolutePath)
+      val global = new Global(settings)
+      val run = new global.Run
+      run.compile(List(src.getAbsolutePath))
+      global.reporter.hasErrors must beFalse
+      val out = new java.io.ByteArrayOutputStream
+      val errMsg = Console.withOut(new java.io.PrintStream(out)) {
+        try { Main.main(Array("--jackson=true", "--ignore=errmodel3.TIgnoredCtor", genDir.getAbsolutePath, outDir.getAbsolutePath)); "" }
+        catch { case e: RuntimeException => e.getMessage }
+      }
+      // without the ignore entry this run fails with "1 error(s)" — the private creator
+      // constructor is a hard error on a @CompiledJson class
+      errMsg must beEmpty
+      val text = new String(out.toByteArray, "UTF-8")
+      text must contain("the class is in the ignore list")
+      def scalaFiles(d: java.io.File): List[java.io.File] =
+        Option(d.listFiles()).toList.flatMap(_.toList.flatMap(f =>
+          if (f.isDirectory) scalaFiles(f) else if (f.getName.endsWith(".scala")) List(f) else Nil))
+      val names = scalaFiles(genDir).map(_.getName)
+      names must contain("_TKeep_DslJsonConverter.scala")
+      names must contain("_TIgnoredHolder_DslJsonConverter.scala")
+      names must not contain "_TIgnoredCtor_DslJsonConverter.scala"
+    }
+
     "pin the mixin wiring warnings at the Main level" >> {
       // the same in-process harness: the broken-wiring models are compiled against a
       // temp dir so they never enter the shared test classes. deserializeAs targets
@@ -160,10 +248,11 @@ class GeneratorDiagnosticsSpec extends Specification {
         |case class WNotAssignableImpl(a: Int) extends WNotAssignable
         |
         |// 4. deserializeAs target that is concrete and assignable but never extracted
-        |// (an unsupported field type skips it)
+        |// (invalid converter usage still skips the class — unknown-type fields are now
+        |// omitted, so the class extracts and only usage errors fail it)
         |@CompiledJson
         |class WBadShapePart extends WUnextracted {
-        |  var e: Either[Int, String] = _
+        |  @JsonAttribute(converter = classOf[StringConverter]) var i: Int = 0
         |}
         |@CompiledJson(deserializeAs = classOf[WBadShapePart])
         |trait WUnextracted
@@ -178,7 +267,7 @@ class GeneratorDiagnosticsSpec extends Specification {
         |@CompiledJson
         |case class WConcreteImpl(a: Int) extends WConcreteTarget
         |
-        |// 6. discriminator with a quote — not JSON-safe
+        |// 6. discriminator with a quote — MixinDescription rejects it at runtime
         |@CompiledJson(discriminator = "ba<<Q>>d")
         |trait WBadDisc
         |@CompiledJson
@@ -198,7 +287,7 @@ class GeneratorDiagnosticsSpec extends Specification {
         |@CompiledJson(name = "same")
         |case class WDupNameB(b: Int) extends WDupNames
         |
-        |// 9. name alias with a quote — extraction ignores the alias (stderr warning)
+        |// 9. name alias with a quote — the runtime writes $type values raw, so it is dropped
         |@CompiledJson
         |trait WBadName
         |@CompiledJson(name = "bad<<Q>>name")
@@ -241,8 +330,8 @@ class GeneratorDiagnosticsSpec extends Specification {
       stdout must contain("duplicate deserialization names")
       stdout must contain("write-only")
       // extraction-level warnings (stderr)
-      stderr must contain("quotes or escape chars")
       stderr must contain("excluded in favor of the property with the same name")
+      stderr must contain("quotes or escape chars")
     }
   }
 }

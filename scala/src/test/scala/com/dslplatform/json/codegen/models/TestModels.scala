@@ -1,5 +1,6 @@
 package com.dslplatform.json.codegen.models
 
+
 import com.dslplatform.json.{CompiledJson, JsonAttribute}
 
 @CompiledJson
@@ -17,9 +18,39 @@ case class TAll(
   n: TInner
 )
 
-// Either is unsupported by both generator and runtime — used for skip/diagnostics tests
+// Either is unsupported by both generator and runtime — used for field-omission/diagnostics tests
 @CompiledJson
 case class TUnsupported(x: Either[Int, String])
+
+// a concrete class whose converter the generator cannot prove — pins the lazy runtime
+// delegate generation for probe-unresolvable field types
+class TUnknownTarget {
+  var x: Int = 0
+}
+
+@CompiledJson
+case class THolderUnknown(u: TUnknownTarget)
+
+// factory parameter with neither a matching property nor a default — the emitted call
+// cannot supply it, so the class must fall back to runtime reflection
+@CompiledJson
+case class TFactoryGap(a: String = "x")
+
+object TFactoryGap {
+  @com.fasterxml.jackson.annotation.JsonCreator
+  def make(a: String = "x", cfg: TUnknownTarget): TFactoryGap = new TFactoryGap(a)
+}
+
+// an abstract (trait) field type has no converter at generation time — Java keeps it as a
+// runtime-resolved delegate preserving the declared type instead of dropping the field
+trait TAbstractValue
+
+@CompiledJson
+case class THoldsAbstract(v: TAbstractValue)
+
+// a parameterized type with no registered converter keeps its full type in the delegate
+@CompiledJson
+case class THoldsEither(e: scala.Either[Int, String])
 
 @CompiledJson
 case class TColl(
@@ -71,6 +102,20 @@ case class TAttr(
 // a single case label for them with exact-name verification selecting the property
 @CompiledJson
 case class TCollideNames(n3307663: Int, n519524: String)
+
+// fullMatch: the colliding n519524 stays unknown instead of binding here. Optional, so a
+// skipped collision leaves the default in place
+@CompiledJson
+case class TFullMatchOff(@JsonAttribute(hashMatch = false) n3307663: Int = 7)
+
+// control: without the option the hash alone decides — the colliding name binds to this
+// the default (no fullMatch): the hash alone decides — the documented trade-off
+@CompiledJson
+case class TFullMatchOn(n3307663: Int = 7)
+
+// exact match on a FAIL-on-unknown class: the colliding name is rejected, not skipped
+@CompiledJson(onUnknown = CompiledJson.Behavior.FAIL)
+case class TFullMatchOffFail(@JsonAttribute(hashMatch = false) n3307663: Int = 7)
 
 @CompiledJson
 class TPlain {
@@ -138,9 +183,8 @@ class TCtorWireName(@com.fasterxml.jackson.annotation.JsonProperty("x") val y: I
 @CompiledJson
 case class TCjcCtor @com.fasterxml.jackson.annotation.JsonCreator() (@com.fasterxml.jackson.annotation.JsonProperty("renamed") a: Int = 0)
 
-// recursive shapes: the nested-extraction cycle guard turns self/mutual references into
-// an honest skip instead of a StackOverflowError (the Instafin run overflowed on
-// exactly this — revenj aggregates reference each other transitively)
+// recursive shapes: a back-reference is a lazy delegate, never a nested extraction — that
+// recursion overflowed the stack on revenj aggregates
 @CompiledJson
 case class TRecursiveNode(value: Int = 0, next: Option[TRecursiveNode] = None)
 
@@ -150,9 +194,67 @@ case class TMutualA(b: Option[TMutualB] = None)
 @CompiledJson
 case class TMutualB(a: Option[TMutualA] = None)
 
+// generic recursion: the lazy delegate resolves per manifest through actualTypes
+@CompiledJson
+case class TRecursiveGen[T](value: Option[T] = None, next: Option[TRecursiveGen[T]] = None)
+
+// recursion alongside an ordinary delegate: the reader takes json (it resolves the lazy one)
+// AND the configure-time delegates — both argument lists have to line up
+@CompiledJson
+case class TRecursiveWithDelegate(
+  amount: Option[BigDecimal] = None,
+  children: Seq[TRecursiveWithDelegate] = Nil
+)
+
+// recursion with both formats: the FormatConverter classes carry the lazy delegates too
+@CompiledJson(formats = Array(CompiledJson.Format.OBJECT, CompiledJson.Format.ARRAY))
+case class TRecursiveDual(
+  @JsonAttribute(index = 0) value: Int = 0,
+  @JsonAttribute(index = 1) next: Option[TRecursiveDual] = None)
+
 // a property whose name is a Scala keyword — revenj maps `type` and the model source
 // declares it backticked; the generated code must escape the identifier everywhere
 // (locals, assignments, member selections, named arguments) — the Instafin compile
 // found exactly this on AccountInfo/ProductSearchResultVM/SearchResultVM
 @CompiledJson
 case class TKeywordField(`type`: String = "", value: Int = 0)
+
+// recursion through a plain class: the probe cannot resolve a class still being generated, so
+// the cycle is recognised structurally here too
+@CompiledJson
+class TPlainRecursive {
+  var v: Int = 0
+  // nullable: a linked list's tail is null, and a bare field would fail the write
+  @JsonAttribute(nullable = true) var next: TPlainRecursive = _
+}
+
+// referenced but unannotated: emitted under AnnotationUsage.Implicit, served by the runtime
+// analyzers otherwise — its shape is extracted either way, for delegate typing
+case class TReferencedPlain(a: Int)
+
+case class TReferencedList(items: List[TReferencedPlain])
+
+@CompiledJson
+case class TRefHolder(r: TReferencedPlain, list: List[TReferencedPlain])
+
+// Iterator[T] — revenj's Streaming<T>: the runtime decodes elements on demand (IteratorDecoder)
+// and the generator delegates to it like any other collection
+@CompiledJson
+case class TIteratorField(
+  items: Iterator[Int] = Nil.iterator,
+  names: Option[Iterator[String]] = None
+)
+
+// scala.TupleN is a case class, so a tuple field is a nested delegate resolving to the runtime's
+// ScalaTupleAnalyzer — ARRAY wire format, byte-identical to runtime analysis
+@CompiledJson
+case class TTupleField(
+  p: (Int, String),
+  t3: (Int, String, Boolean),
+  nested: (Option[Int], List[String]),
+  opt: Option[(Int, String)]
+)
+
+// an existential tuple element: gated on an Object converter, as List[_] is
+@CompiledJson
+case class TTupleAny(p: (Any, Int))

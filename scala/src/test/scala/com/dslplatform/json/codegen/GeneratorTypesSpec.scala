@@ -64,8 +64,9 @@ class GeneratorTypesSpec extends Specification {
       shape.fields.head.kind must_=== FieldKind.ArrayOf(in("java.lang.String"))
     }
 
-    "rejects char scalars" >> {
-      shapeOf(classOf[models.TCharField]) must beNone
+    "omits char scalars from the generated converter" >> {
+      val shape = shapeOf(classOf[models.TCharField]).getOrElse(sys.error("expected a shape"))
+      shape.fields must beEmpty
       stderrOf(shapeOf(classOf[models.TCharField])) must contain("Char")
     }
   }
@@ -198,8 +199,9 @@ class GeneratorTypesSpec extends Specification {
       src must contain("var when: java.time.LocalDate = null")
     }
 
-    "rejects types without a registered converter via the probe" >> {
-      ModelShape.extract(mirror, classOf[models.TUnresolvable], Some(probe)) must beNone
+    "retains types without a registered converter via the probe as lazy delegates" >> {
+      val shape = ModelShape.extract(mirror, classOf[models.TUnresolvable], Some(probe)).getOrElse(sys.error("expected a shape"))
+      shape.fields.head.kind must_=== FieldKind.LazyNested("java.io.File")
       val err = stderrOf(ModelShape.extract(mirror, classOf[models.TUnresolvable], Some(probe)))
       err must contain("java.io.File")
       err must contain("no registered converter")

@@ -13,6 +13,12 @@ sealed trait FieldKind
 object FieldKind {
   case class Inline(spec: InlineSpec) extends FieldKind
   case class Nested(scalaName: String, shape: CaseClassShape, args: Seq[FieldKind] = Nil) extends FieldKind
+  /**
+   * A back-reference into a shape being extracted. Resolving it during the converter's own
+   * configure would hit the external-converter re-entrancy guard and come back null, so the
+   * delegate resolves on first use instead.
+   */
+  case class LazyNested(scalaName: String, args: Seq[FieldKind] = Nil) extends FieldKind
   case class Option(inner: FieldKind) extends FieldKind
   case class Collection(element: FieldKind, fqName: String) extends FieldKind
   case class Map2(key: FieldKind, value: FieldKind) extends FieldKind
@@ -45,7 +51,7 @@ object FieldKind {
    * `Any` in emitted vars/casts.
    */
   case class TypeParam(index: Int) extends FieldKind
-  case class Unsupported(description: String) extends FieldKind
+  case class Unsupported(description: String, usageError: Boolean = false) extends FieldKind
 
   def containsTypeParam(kind: FieldKind): Boolean = kind match {
     case _: FieldKind.TypeParam => true
@@ -54,6 +60,7 @@ object FieldKind {
     case FieldKind.Map2(k, v) => containsTypeParam(k) || containsTypeParam(v)
     case FieldKind.ArrayOf(el) => containsTypeParam(el)
     case FieldKind.Nested(_, _, args) => args.exists(containsTypeParam)
+    case FieldKind.LazyNested(_, args) => args.exists(containsTypeParam)
     case _ => false
   }
 
@@ -64,6 +71,7 @@ object FieldKind {
     case FieldKind.Map2(k, v) => containsExistential(k) || containsExistential(v)
     case FieldKind.ArrayOf(el) => containsExistential(el)
     case FieldKind.Nested(_, _, args) => args.exists(containsExistential)
+    case FieldKind.LazyNested(_, args) => args.exists(containsExistential)
     case _ => false
   }
 
@@ -77,6 +85,9 @@ object FieldKind {
     case n: FieldKind.Nested =>
       if (n.args.isEmpty) n.scalaName
       else s"${n.scalaName}[${n.args.map(widen).mkString(", ")}]"
+    case l: FieldKind.LazyNested =>
+      if (l.args.isEmpty) l.scalaName
+      else s"${l.scalaName}[${l.args.map(widen).mkString(", ")}]"
     case o: FieldKind.Option => s"Option[${widen(o.inner)}]"
     case c: FieldKind.Collection => s"${c.fqName}[${widen(c.element)}]"
     case m: FieldKind.Map2 => s"scala.collection.immutable.Map[${widen(m.key)}, ${widen(m.value)}]"
@@ -150,7 +161,12 @@ case class FieldShape(
   /** True when the JSON name came from an explicit @JsonAttribute(name = ...). */
   explicitName: Boolean = false,
   /** Rendered declared Scala type (used for converter properties and naming strategies). */
-  declaredType: String = ""
+  declaredType: String = "",
+  /**
+   * Java's AttributeInfo.fullMatch (`@JsonAttribute(hashMatch = false)`): verify the wire name
+   * after the hash, so a name that merely collides is unknown rather than bound here.
+   */
+  fullMatch: Boolean = false
 )
 
 /**
@@ -159,14 +175,58 @@ case class FieldShape(
  */
 class CodegenErrorException(message: String) extends RuntimeException(message)
 
-/** A parameter of an @JsonCreator/@JsonbCreator companion factory method. */
-case class FactoryParam(name: String, wireName: Option[String])
+/**
+ * Which external annotation families the generator reads — the Java processor's
+ * `dsljson.jackson`/`dsljson.jsonb`, plus gson, which Java has no option for. A family off is
+ * invisible: no wire names, ignores or creators, and a class annotated only with its creator is
+ * not discovered.
+ *
+ * All default OFF to match the runtime, which reads no external annotations at all (its creator
+ * discovery needs a `Settings.creatorMarker`). The Java processor is more permissive here.
+ */
+case class ScanOptions(jackson: Boolean = false, jsonb: Boolean = false, gson: Boolean = false)
+
+object ScanOptions {
+  /** Nothing scanned — the default, matching the runtime. */
+  val None = ScanOptions()
+  /** Every family scanned. */
+  val All = ScanOptions(jackson = true, jsonb = true, gson = true)
+}
+
+/**
+ * How types referenced by an annotated model are handled — Java's `dsljson.annotation`. A
+ * referenced type with no annotation of its own is a converter candidate under IMPLICIT (Java's
+ * default); the strict modes fail generation instead of covering it silently.
+ */
+sealed trait AnnotationUsage { def flag: String }
+
+object AnnotationUsage {
+  /** Generate converters for referenced, unannotated types — Java's default. */
+  case object Implicit extends AnnotationUsage { val flag = "IMPLICIT" }
+  /** Fail generation when a referenced type carries no annotation of its own. */
+  case object Explicit extends AnnotationUsage { val flag = "EXPLICIT" }
+  /**
+   * Implicit, except a `java.*`/`scala.*` type the generator cannot serve fails instead of
+   * warning — JDK and Scala-library types must bring their own converter.
+   */
+  case object NonJavaOrScala extends AnnotationUsage { val flag = "NON_JAVA_OR_SCALA" }
+}
+
+/**
+ * A parameter of an @JsonCreator/@JsonbCreator companion factory method.
+ * `hasDefault`: Scala synthesizes `<method>$default$<n>` getters on the companion for
+ * defaulted parameters — the emitted call supplies named arguments for matched fields only,
+ * so an unmatched parameter is only suppliable when it has a default.
+ */
+case class FactoryParam(name: String, wireName: Option[String], hasDefault: Boolean = false)
 
 /**
  * A @JsonCreator/@JsonbCreator companion method (Java's annotatedFactory parity) —
  * construction goes through it; parameters match properties by name or wire name.
+ * `methodSym`: the companion method symbol — the attach site probe-verifies it is
+ * callable from generated code before wiring the factory.
  */
-case class FactoryCreator(methodName: String, params: Seq[FactoryParam])
+case class FactoryCreator(methodName: String, params: Seq[FactoryParam], methodSym: ru.Symbol)
 
 /**
  * Builder construction (Java's BuilderInfo parity): the companion factory method
@@ -243,12 +303,16 @@ case class MixinOptions(deserializeAs: Option[String], discriminator: Option[Str
 
 object ModelShape {
 
+  /** scala.TupleN — positional (array-format) values, served by the runtime's ScalaTupleAnalyzer */
+  private val TupleNamePrefix = "scala.Tuple"
+
   private val CollectionNames = Set(
     "scala.collection.immutable.List",
     "scala.collection.immutable.Vector",
     "scala.collection.immutable.Set",
     "scala.collection.Seq",
-    "scala.collection.mutable.ArrayBuffer")
+    "scala.collection.mutable.ArrayBuffer",
+    "scala.collection.Iterator")
 
   private val PrimitiveNames = Set(
     "scala.Int", "scala.Long", "scala.Double", "scala.Float", "scala.Short",
@@ -327,7 +391,8 @@ object ModelShape {
     nullable: Option[Boolean],
     index: Int,
     alwaysWrite: Boolean,
-    converter: Option[String])
+    converter: Option[String],
+    fullMatch: Boolean = false)
 
   private val DefaultAttrOptions = AttrOptions(None, Nil, ignore = false, mandatory = false, nullable = None, index = -1, alwaysWrite = false, None)
 
@@ -358,7 +423,7 @@ object ModelShape {
    * reflection takes over), ALLOW (generate without the unknown fields) or ERROR (fail).
    * Java's WARNING generates a partial converter; the port keeps the runtime fallback.
    */
-  def extract(mirror: ru.Mirror, cls: Class[_], probe: Option[DslJson[_]] = None, mixins: Set[Class[_]] = Set.empty, unknownMode: String = "WARNING", loader: ClassLoader = null, converterRegistry: Map[String, ConverterRecord] = Map.empty): Option[CaseClassShape] = {
+  def extract(mirror: ru.Mirror, cls: Class[_], probe: Option[DslJson[_]] = None, mixins: Set[Class[_]] = Set.empty, unknownMode: String = "WARNING", loader: ClassLoader = null, converterRegistry: Map[String, ConverterRecord] = Map.empty, scan: ScanOptions = ScanOptions.None, usage: AnnotationUsage = AnnotationUsage.Implicit): Option[CaseClassShape] = {
     val sym = try mirror.classSymbol(cls).asClass
     catch {
       case t: Throwable =>
@@ -384,10 +449,38 @@ object ModelShape {
         // skips with the usual warning instead of looping
         val base =
           if (isModuleClass(cls)) extractModule(cls.getName, opts)
-          else if (sym.isCaseClass) extractCase(mirror, sym, cls.getName, opts, probe, mixins, unknownMode, loader, converterRegistry, Set(sym.fullName))
-          else extractPlain(mirror, sym, cls, cls.getName, opts, probe, mixins, unknownMode, loader, converterRegistry, Set(sym.fullName))
-        base.map { s =>
-          findFactory(mirror, cls).fold(s)(fc => s.copy(factory = Some(fc)))
+          else if (sym.isCaseClass) extractCase(mirror, sym, cls.getName, opts, probe, mixins, unknownMode, loader, converterRegistry, Set(sym.fullName), scan, usage)
+          else extractPlain(mirror, sym, cls, cls.getName, opts, probe, mixins, unknownMode, loader, converterRegistry, Set(sym.fullName), scan, usage)
+        base.flatMap { s =>
+          findFactory(mirror, cls, scan) match {
+            case None => Some(s)
+            case Some(fc) =>
+              val modelPackage = if (cls.getName.contains('.')) cls.getName.substring(0, cls.getName.lastIndexOf('.')) else ""
+              if (!isCallableFrom(fc.methodSym, modelPackage)) {
+                // Java parity (Analysis: "Factory method ... is annotated with @JsonCreator,
+                // but it's not accessible.") — same severity split as the creator ctor:
+                // hard error for @CompiledJson classes, warn-and-skip otherwise. Emitting
+                // the call regardless would not compile; ignoring the factory silently
+                // would change the construction contract
+                val msg = s"the @JsonCreator factory method '${fc.methodName}' is not accessible from generated code"
+                if (sym.annotations.exists(_.toString.startsWith("com.dslplatform.json.CompiledJson")))
+                  throw new CodegenErrorException(s"converter for ${cls.getName}: $msg")
+                warn(s"converter for ${cls.getName} skipped: $msg; runtime reflection will handle this class")
+                None
+              } else {
+                // the emitted call supplies one named argument per matched field — a factory
+                // parameter with no matching property can only compile when it has a default;
+                // without one the call would not typecheck, so the class falls back to the
+                // runtime analyzer instead of emitting broken code
+                val unsupplied = fc.params.filterNot { p =>
+                  s.fields.exists(f => f.name == p.name || p.wireName.contains(f.jsonName)) || p.hasDefault
+                }
+                if (unsupplied.nonEmpty) {
+                  warn(s"converter for ${cls.getName} skipped: factory parameter(s) ${unsupplied.map(_.name).mkString(", ")} have no matching property and no default; runtime reflection will handle this class")
+                  None
+                } else Some(s.copy(factory = Some(fc)))
+              }
+          }
         }
       case None => None
     }
@@ -490,7 +583,7 @@ object ModelShape {
     Some(shape(binaryName, Nil, isCase = true, ctorArgs = Nil, classOpts = classOpts, typeParameters = Nil, isModule = true))
   }
 
-  private def extractCase(mirror: ru.Mirror, sym: ru.ClassSymbol, binaryName: String, classOpts: ClassOptions, probe: Option[DslJson[_]], mixins: Set[Class[_]], unknownMode: String, loader: ClassLoader, converterRegistry: Map[String, ConverterRecord], visiting: Set[String] = Set.empty): Option[CaseClassShape] = {
+  private def extractCase(mirror: ru.Mirror, sym: ru.ClassSymbol, binaryName: String, classOpts: ClassOptions, probe: Option[DslJson[_]], mixins: Set[Class[_]], unknownMode: String, loader: ClassLoader, converterRegistry: Map[String, ConverterRecord], visiting: Set[String], scan: ScanOptions, usage: AnnotationUsage): Option[CaseClassShape] = {
     // nested-class references classify here too — an inner class must not become a shape
     if (isInnerClass(sym)) {
       warn(s"converter for $binaryName skipped: nested inside a class or trait (an inner class) — generated code cannot reference inner classes by their dotted names; runtime reflection will handle this class")
@@ -509,6 +602,14 @@ object ModelShape {
     val typeParamNames = try sym.typeParams.map(_.name.decodedName.toString).toList
     catch { case _: Throwable => Nil }
     val typeParamIndex = typeParamNames.zipWithIndex.toMap
+
+    val modelPackage = if (binaryName.contains('.')) binaryName.substring(0, binaryName.lastIndexOf('.')) else ""
+    // a ctor parameter's accessor decides writer-side access: `private val` parameters have
+    // class-private accessors the emitted code cannot read back
+    def accessorCallable(p: ru.Symbol): Boolean = {
+      val accessor = sym.info.member(ru.TermName(p.name.decodedName.toString))
+      accessor == ru.NoSymbol || accessor.isPublic || accessor.isProtected || isCallableFrom(accessor, modelPackage)
+    }
 
     // `apply$default$N` getters, keyed by param symbol so lookups are by identity, not position.
     val defaultGetters: Map[ru.Symbol, Option[String]] =
@@ -531,10 +632,16 @@ object ModelShape {
     params.foreach { p =>
       val name = p.name.decodedName.toString
       val annotated = p.annotations.exists(_.toString.startsWith("com.dslplatform.json.JsonAttribute"))
-      val opts = propertyOptions(p.annotations)
-      if (p.annotations.exists(_.toString.startsWith("com.fasterxml.jackson.annotation.JacksonInject"))) {
+      val opts = propertyOptions(p.annotations, scan)
+      if (scan.jackson && p.annotations.exists(_.toString.startsWith("com.fasterxml.jackson.annotation.JacksonInject"))) {
         warn(s"converter for $binaryName skipped: constructor parameter '$name' is @JacksonInject-injected — the converter cannot supply it; runtime reflection will handle this class")
         failed = true
+      } else if (!accessorCallable(p)) {
+        // Java's parity for non-accessible fields: warn and leave them out of the wire
+        // contract — the ctor arg still needs a value, so the reader passes the default
+        warn(s"converter for $binaryName: constructor parameter '$name' has a non-accessible accessor — the property is ignored in the generated converter")
+        ignored += 1
+        ctorArgs += ctorDefault(p.typeSignature)
       } else if (opts.ignore) {
         ignored += 1
         ctorArgs += ctorDefault(p.typeSignature)
@@ -548,7 +655,7 @@ object ModelShape {
           warn(s"converter for $binaryName skipped: duplicate JSON property name '$jsonName'")
           failed = true
         }
-        val baseKind = classifyScala(mirror, p.typeSignature, name, probe, mixins, typeParamIndex, sym, converterRegistry, visiting)
+        val baseKind = classifyScala(mirror, p.typeSignature, name, probe, mixins, typeParamIndex, sym, converterRegistry, visiting, scan, usage, unknownMode)
         val kind = opts.converter match {
           case Some(fqcn) =>
             if (FieldKind.containsTypeParam(baseKind)) {
@@ -559,15 +666,30 @@ object ModelShape {
           case None => baseKind
         }
         kind match {
-          case u: FieldKind.Unsupported =>
+          case u: FieldKind.Unsupported if u.usageError =>
+            // invalid explicit usage — omitting an explicitly annotated field would silently
+            // drop it, so WARNING keeps the class on the runtime-reflection fallback
             if (unknownMode == "ERROR")
               throw new CodegenErrorException(s"converter for $binaryName: field '$name: ${u.description}' is not supported by the converter generator (unknown-types=ERROR)")
             else if (unknownMode == "ALLOW") {
-              // Java's UnknownTypes.ALLOW: generate the converter without the unknown field
               ignored += 1
               ctorArgs += ctorDefault(p.typeSignature)
-            } else
+            } else {
               warn(s"converter for $binaryName skipped: field '$name: ${u.description}' is not supported by the converter generator; runtime reflection will handle this class")
+              failed = true
+            }
+          case u: FieldKind.Unsupported =>
+            if (unknownMode == "ERROR")
+              throw new CodegenErrorException(s"converter for $binaryName: field '$name: ${u.description}' is not supported by the converter generator (unknown-types=ERROR)")
+            else {
+              // Java generates under WARNING/ALLOW; this field shape cannot be rendered as a
+              // delegate, so it is omitted and the ctor arg gets its default — the class
+              // itself still converts
+              if (unknownMode == "WARNING")
+                warn(s"converter for $binaryName: field '$name: ${u.description}' is not supported by the converter generator — the field is omitted from the generated converter")
+              ignored += 1
+              ctorArgs += ctorDefault(p.typeSignature)
+            }
           case ok =>
             fields += FieldShape(
               name = name,
@@ -582,7 +704,8 @@ object ModelShape {
               nullable = resolveNullable(opts.nullable, ok),
               defaultGetter = defaultGetters.get(p).flatten,
               explicitName = opts.name.isDefined,
-              declaredType = renderType(p.typeSignature))
+              declaredType = renderType(p.typeSignature),
+              fullMatch = opts.fullMatch)
             ctorArgs += name
         }
       }
@@ -597,7 +720,7 @@ object ModelShape {
    * (mirroring what the runtime ScalaClassAnalyzer accepts); anything unsupported falls the
    * whole class back to runtime. Generic plain classes follow the case-class path.
    */
-  private def extractPlain(mirror: ru.Mirror, sym: ru.ClassSymbol, cls: Class[_], binaryName: String, classOpts: ClassOptions, probe: Option[DslJson[_]], mixins: Set[Class[_]], unknownMode: String, loader: ClassLoader, converterRegistry: Map[String, ConverterRecord], visiting: Set[String] = Set.empty): Option[CaseClassShape] = {
+  private def extractPlain(mirror: ru.Mirror, sym: ru.ClassSymbol, cls: Class[_], binaryName: String, classOpts: ClassOptions, probe: Option[DslJson[_]], mixins: Set[Class[_]], unknownMode: String, loader: ClassLoader, converterRegistry: Map[String, ConverterRecord], visiting: Set[String], scan: ScanOptions, usage: AnnotationUsage): Option[CaseClassShape] = {
     // same type-parameter capture as the case-class path
     val typeParamNames = try sym.typeParams.map(_.name.decodedName.toString).toList
     catch { case _: Throwable => Nil }
@@ -612,15 +735,15 @@ object ModelShape {
     // construction path (parameters match properties BY NAME — wire names don't affect
     // matching). Computed before builder detection: Java's usesBuilder() consults it.
     val creatorMethod = try {
-      sym.info.member(ru.nme.CONSTRUCTOR).alternatives.map(_.asMethod).find { m =>
+      sym.info.member(ru.termNames.CONSTRUCTOR).alternatives.map(_.asMethod).find { m =>
         m != ctorMethod && m.annotations.exists { a =>
           val s = a.toString
-          s.startsWith("com.fasterxml.jackson.annotation.JsonCreator") ||
-            s.startsWith("javax.json.bind.annotation.JsonbCreator")
+          (scan.jackson && s.startsWith("com.fasterxml.jackson.annotation.JsonCreator")) ||
+            (scan.jsonb && s.startsWith("javax.json.bind.annotation.JsonbCreator"))
         }
       }
     } catch { case _: Throwable => None }
-    val factoryCreator = findFactory(mirror, cls)
+    val factoryCreator = findFactory(mirror, cls, scan)
     // Builder pattern (Java's BuilderInfo parity) — but Java's usesBuilder() rule: the
     // builder is used ONLY when no creator exists; an incidental builder() companion
     // method (revenj aggregates) must not hijack a class whose @JsonCreator is the real
@@ -628,7 +751,7 @@ object ModelShape {
     // below don't apply.
     val builderInfo =
       if (creatorMethod.isDefined || factoryCreator.isDefined) None
-      else detectBuilder(sym, typeParamNames)
+      else detectBuilder(sym, typeParamNames, scan)
     val withBuilder = builderInfo.isDefined
     // construction goes through the creator (or the builder) — the primary-ctor rules below don't apply
     val primaryCtorRelevant = !withBuilder && creatorMethod.isEmpty && factoryCreator.isEmpty
@@ -640,14 +763,7 @@ object ModelShape {
     // errors (Java ERROR parity); creator-discovered classes keep warn-and-skip.
     val modelPackage = if (binaryName.contains('.')) binaryName.substring(0, binaryName.lastIndexOf('.')) else ""
     val annotated = sym.annotations.exists(_.toString.startsWith("com.dslplatform.json.CompiledJson"))
-    def accessible(d: ru.Symbol): Boolean =
-      d.isPublic || {
-        val pw = d.privateWithin
-        pw != null && pw != ru.NoSymbol && pw.isPackageClass && modelPackage.nonEmpty && {
-          val pkg = pw.fullName.toString
-          modelPackage == pkg || modelPackage.startsWith(pkg + ".")
-        }
-      }
+    def accessible(d: ru.Symbol): Boolean = isCallableFrom(d, modelPackage)
     def reject(msg: String): Unit = {
       if (annotated) throw new CodegenErrorException(s"converter for $binaryName: $msg")
       warn(s"converter for $binaryName skipped: $msg; runtime reflection will handle this class")
@@ -657,7 +773,10 @@ object ModelShape {
       return None
     }
     // the creator ctor is what generated code calls — a bare private one cannot be
-    // referenced from emitted code (reflective construction is not implemented yet)
+    // referenced from emitted code (reflective construction is not implemented yet);
+    // same severity split as other unreachable members: hard error for @CompiledJson
+    // classes (Java's "Constructor ... is annotated with @JsonCreator, but it's not
+    // accessible."), warn-and-skip otherwise
     if (creatorMethod.exists(cm => !accessible(cm))) {
       reject("the @JsonCreator constructor is not accessible from generated code")
       return None
@@ -696,7 +815,7 @@ object ModelShape {
     // checks (pairing, builder completeness) can reject on them; the annotations live on
     // trait members (revenj internals). Ctor-parameter annotations are not consulted here:
     // an ignored val param still needs its ctor argument.
-    val jsonGetters = getters.filterNot(g => propertyOptions(g.annotations).ignore)
+    val jsonGetters = getters.filterNot(g => propertyOptions(g.annotations, scan).ignore)
     // val/var ctor parameters are ctor-bound properties (getter, no setter — the value
     // arrives at construction); a bare parameter (no getter) can never receive one
     val isCtorBound = (g: ru.MethodSymbol) => ctorParamNames.contains(g.name.decodedName.toString)
@@ -705,7 +824,7 @@ object ModelShape {
       warn(s"converter for $binaryName skipped: plain class constructor parameter(s) ${bareCtorParams.mkString(", ")} are not properties (no public getter) and cannot be populated from JSON; runtime reflection will handle this class")
       return None
     }
-    val injectedCtorParams = ctorParamSyms.filter(p => p.annotations.exists(_.toString.startsWith("com.fasterxml.jackson.annotation.JacksonInject")))
+    val injectedCtorParams = if (scan.jackson) ctorParamSyms.filter(p => p.annotations.exists(_.toString.startsWith("com.fasterxml.jackson.annotation.JacksonInject"))) else Nil
     if (primaryCtorRelevant && injectedCtorParams.nonEmpty) {
       warn(s"converter for $binaryName skipped: constructor parameter(s) ${injectedCtorParams.map(_.name.decodedName.toString).mkString(", ")} are @JacksonInject-injected — the converter cannot supply them; runtime reflection will handle this class")
       return None
@@ -773,7 +892,7 @@ object ModelShape {
       val name = g.name.decodedName.toString
       val anns = g.annotations ++ fieldSyms.getOrElse(name.trim, Nil).flatMap(_.annotations) ++
         ctorParamAnns.getOrElse(name.trim, Nil)
-      val opts = propertyOptions(anns)
+      val opts = propertyOptions(anns, scan)
       val annotated = anns.exists(_.toString.startsWith("com.dslplatform.json.JsonAttribute"))
       // under the EXPLICIT policy only annotated properties are part of the converter
       if (opts.ignore || (classOpts.objectFormatPolicy == "EXPLICIT" && !annotated)) ignored += 1
@@ -785,18 +904,33 @@ object ModelShape {
         }
         val kind = opts.converter match {
           case Some(fqcn) => classifyCustom(g.typeSignature.resultType, fqcn, loader)
-          case None => classifyScala(mirror, g.typeSignature.resultType, name, probe, mixins, typeParamIndex, sym, converterRegistry, visiting)
+          case None => classifyScala(mirror, g.typeSignature.resultType, name, probe, mixins, typeParamIndex, sym, converterRegistry, visiting, scan, usage, unknownMode)
         }
         kind match {
-          case u: FieldKind.Unsupported =>
+          case u: FieldKind.Unsupported if u.usageError =>
+            // invalid explicit usage — WARNING keeps the class on the runtime-reflection
+            // fallback instead of silently dropping an explicitly annotated property
             if (unknownMode == "ERROR" && !isCtorBound(g))
               throw new CodegenErrorException(s"converter for $binaryName: property '$name: ${u.description}' is not supported by the converter generator (unknown-types=ERROR)")
             else if (unknownMode == "ALLOW" && !isCtorBound(g))
-              // Java's UnknownTypes.ALLOW: generate without the unknown property — a
-              // ctor-bound property cannot be omitted (the constructor needs the arg)
               ignored += 1
-            else
+            else {
               warn(s"converter for $binaryName skipped: property '$name: ${u.description}' is not supported by the converter generator; runtime reflection will handle this class")
+              failed = true
+            }
+          case u: FieldKind.Unsupported =>
+            if (unknownMode == "ERROR" && !isCtorBound(g))
+              throw new CodegenErrorException(s"converter for $binaryName: property '$name: ${u.description}' is not supported by the converter generator (unknown-types=ERROR)")
+            else if (!isCtorBound(g)) {
+              // Java generates under WARNING/ALLOW; a ctor-bound property cannot be omitted
+              // (the constructor needs the arg), so those still skip the class below
+              if (unknownMode == "WARNING")
+                warn(s"converter for $binaryName: property '$name: ${u.description}' is not supported by the converter generator — the property is omitted from the generated converter")
+              ignored += 1
+            } else {
+              warn(s"converter for $binaryName skipped: property '$name: ${u.description}' is not supported by the converter generator; runtime reflection will handle this class")
+              failed = true
+            }
           case ok
               if typeParamNames.nonEmpty && ok.isInstanceOf[FieldKind.ArrayOf] && FieldKind.containsTypeParam(ok) =>
             // case classes have a reflective-construction path for Array[T] fields;
@@ -816,7 +950,8 @@ object ModelShape {
               alwaysWrite = opts.alwaysWrite,
               nullable = resolveNullable(opts.nullable, ok),
               explicitName = opts.name.isDefined,
-              declaredType = renderType(g.typeSignature.resultType))
+              declaredType = renderType(g.typeSignature.resultType),
+              fullMatch = opts.fullMatch)
         }
       }
     }
@@ -849,12 +984,13 @@ object ModelShape {
    * Property options: @JsonAttribute values (which win per field — Java's findNameAlias
    * order) merged with the Jackson/JSON-B/gson annotations the Java processor recognizes
    * (value() = wire name, index(), required(); ignores drop the property). Non-null
-   * markers stay unrecognized — Java gates those behind dsljson.nullable.
+   * markers stay unrecognized — Java gates those behind dsljson.nullable. `scan` decides which
+   * external families are read at all.
    */
-  private def propertyOptions(anns: Seq[Any]): AttrOptions = {
+  private def propertyOptions(anns: Seq[Any], scan: ScanOptions = ScanOptions.None): AttrOptions = {
     val base = anns.find(_.toString.startsWith("com.dslplatform.json.JsonAttribute"))
       .flatMap(readJsonAttribute).getOrElse(DefaultAttrOptions)
-    val external = readExternalPropertyOptions(anns)
+    val external = readExternalPropertyOptions(anns, scan)
     if (external == DefaultAttrOptions) base
     else base.copy(
       name = base.name.orElse(external.name),
@@ -863,7 +999,7 @@ object ModelShape {
       ignore = base.ignore || external.ignore)
   }
 
-  private def readExternalPropertyOptions(anns: Seq[Any]): AttrOptions = {
+  private def readExternalPropertyOptions(anns: Seq[Any], scan: ScanOptions = ScanOptions.None): AttrOptions = {
     var name: Option[String] = None
     var index = -1
     var mandatory = false
@@ -871,9 +1007,11 @@ object ModelShape {
     anns.foreach { a =>
       val s = a.toString
       val kind =
-        if (s.startsWith("com.fasterxml.jackson.annotation.JsonIgnore") || s.startsWith("javax.json.bind.annotation.JsonbTransient")) "ignore"
-        else if (s.startsWith("com.fasterxml.jackson.annotation.JsonProperty")) "jackson"
-        else if (s.startsWith("com.google.gson.annotations.SerializedName") || s.startsWith("javax.json.bind.annotation.JsonbProperty")) "alias"
+        if ((scan.jackson && s.startsWith("com.fasterxml.jackson.annotation.JsonIgnore")) ||
+          (scan.jsonb && s.startsWith("javax.json.bind.annotation.JsonbTransient"))) "ignore"
+        else if (scan.jackson && s.startsWith("com.fasterxml.jackson.annotation.JsonProperty")) "jackson"
+        else if ((scan.gson && s.startsWith("com.google.gson.annotations.SerializedName")) ||
+          (scan.jsonb && s.startsWith("javax.json.bind.annotation.JsonbProperty"))) "alias"
         else ""
       if (kind.nonEmpty) {
         try {
@@ -898,30 +1036,55 @@ object ModelShape {
   /**
    * Java's annotatedFactory parity: a @JsonCreator/@JsonbCreator companion method. Generic
    * classes keep their constructor path — their construction is manifest-dependent.
+   * `scan` gates the two creator families (Java's dsljson.jackson / dsljson.jsonb); off by
+   * default, like every external family.
    */
-  private[codegen] def findFactory(mirror: ru.Mirror, cls: Class[_]): Option[FactoryCreator] = {
-    try {
-      val sym = mirror.classSymbol(cls).asClass
-      if (sym.typeParams.nonEmpty) None
-      else {
-        val comp = sym.companion
-        if (comp == null || comp == ru.NoSymbol || !comp.isModule) None
-        else {
-          val method = comp.info.members.toList.find { m =>
-            m.isMethod && m.annotations.exists { a =>
-              val s = a.toString
-              s.startsWith("com.fasterxml.jackson.annotation.JsonCreator") ||
-                s.startsWith("javax.json.bind.annotation.JsonbCreator")
-            }
-          }.map(_.asMethod)
-          method.map { m =>
-            FactoryCreator(m.name.decodedName.toString, m.paramLists.flatten.map { p =>
-              FactoryParam(p.name.decodedName.toString, propertyOptions(p.annotations).name)
-            })
-          }
-        }
+  /**
+   * A member is callable from generated code (which lives in the model's package) when it is
+   * public, or its qualified-private qualifier is an ancestor package (private[pkg] —
+   * probe-verified).
+   */
+  private def isCallableFrom(d: ru.Symbol, modelPackage: String): Boolean =
+    d.isPublic || {
+      val pw = d.privateWithin
+      pw != null && pw != ru.NoSymbol && pw.isPackageClass && modelPackage.nonEmpty && {
+        val pkg = pw.fullName.toString
+        modelPackage == pkg || modelPackage.startsWith(pkg + ".")
       }
-    } catch { case _: Throwable => None }
+    }
+
+  private[codegen] def findFactory(mirror: ru.Mirror, cls: Class[_], scan: ScanOptions = ScanOptions.None): Option[FactoryCreator] = {
+    val found: Option[ru.MethodSymbol] =
+      try {
+        val sym = mirror.classSymbol(cls).asClass
+        if (sym.typeParams.nonEmpty) None
+        else {
+          val comp = sym.companion
+          if (comp == null || comp == ru.NoSymbol || !comp.isModule) None
+          else
+            comp.info.members.toList.find { m =>
+              m.isMethod && m.annotations.exists { a =>
+                val s = a.toString
+                (scan.jackson && s.startsWith("com.fasterxml.jackson.annotation.JsonCreator")) ||
+                  (scan.jsonb && s.startsWith("javax.json.bind.annotation.JsonbCreator"))
+              }
+            }.map(_.asMethod)
+        }
+      } catch { case _: Throwable => None }
+    found match {
+      case None => None
+      case Some(m) =>
+        val mname = m.name.decodedName.toString
+        val params = m.paramLists.flatten.zipWithIndex.map { case (p, i) =>
+          // the synthesized `<method>$default$<n>` getter decides whether an unmatched
+          // parameter is still suppliable when the emitted named-argument call is built
+          val hasDefault =
+            try m.owner.typeSignature.member(ru.TermName(mname + "$default$" + (i + 1))) != ru.NoSymbol
+            catch { case _: Throwable => false }
+          FactoryParam(p.name.decodedName.toString, propertyOptions(p.annotations, scan).name, hasDefault)
+        }
+        Some(FactoryCreator(mname, params, m))
+    }
   }
 
   /**
@@ -929,7 +1092,7 @@ object ModelShape {
    * Case A (an annotated build method, no factory). Generic classes stay out —
    * construction is manifest-dependent.
    */
-  private def detectBuilder(sym: ru.ClassSymbol, typeParamNames: List[String]): Option[(Option[String], String, ru.ClassSymbol)] = {
+  private def detectBuilder(sym: ru.ClassSymbol, typeParamNames: List[String], scan: ScanOptions = ScanOptions.None): Option[(Option[String], String, ru.ClassSymbol)] = {
     if (typeParamNames.nonEmpty) return None
     try {
       val comp = sym.companion
@@ -956,8 +1119,8 @@ object ModelShape {
             // `new Builder()` needs a no-arg builder ctor; the method must be public,
             // zero-arg and return the model.
             def isCreatorAnn(s: String): Boolean =
-              s.startsWith("com.fasterxml.jackson.annotation.JsonCreator") ||
-                s.startsWith("javax.json.bind.annotation.JsonbCreator") ||
+              (scan.jackson && s.startsWith("com.fasterxml.jackson.annotation.JsonCreator")) ||
+                (scan.jsonb && s.startsWith("javax.json.bind.annotation.JsonbCreator")) ||
                 s.startsWith("com.dslplatform.json.CompiledJson")
             comp.info.members.collect { case t if t.isClass => t.asClass }
               .flatMap { bc =>
@@ -992,6 +1155,7 @@ object ModelShape {
           case "index" => opts = opts.copy(index = constInt(arg).getOrElse(-1))
           case "includeToMinimal" => opts = opts.copy(alwaysWrite = constEnumName(arg).contains("ALWAYS"))
           case "converter" => opts = opts.copy(converter = constClassOf(arg).filter(_.nonEmpty))
+          case "hashMatch" => opts = opts.copy(fullMatch = isFullMatch(arg))
           case _ =>
         }
       }
@@ -1008,6 +1172,13 @@ object ModelShape {
       val constant = arg.getClass.getMethod("const").invoke(arg)
       Option(constant.getClass.getMethod("value").invoke(constant)).flatMap(v => Option(String.valueOf(v)))
     } catch { case _: Throwable => None }
+
+  /**
+   * Java's Analysis.isFullMatch: `@JsonAttribute(hashMatch = …)` negated. Dispatch always matches
+   * on the name hash — the member is named after the optimisation it turns off — so this is the
+   * extra exact-name check.
+   */
+  private def isFullMatch(member: Any): Boolean = constBool(member).contains(false)
 
   private def constBool(arg: Any): Option[Boolean] =
     try {
@@ -1093,7 +1264,7 @@ object ModelShape {
   private def classifyCustom(t: ru.Type, converterFqcn: String, loader: ClassLoader): FieldKind = {
     val rendered = renderType(t)
     if (PrimitiveNames.contains(t.typeSymbol.fullName))
-      FieldKind.Unsupported(s"converter on primitive type $rendered")
+      FieldKind.Unsupported(s"converter on primitive type $rendered", usageError = true)
     else FieldKind.Custom(converterFqcn, rendered, defaultValue = converterDefault(converterFqcn, loader), form = converterForm(converterFqcn, loader), binder = converterBinderForm(converterFqcn, loader))
   }
 
@@ -1325,7 +1496,7 @@ object ModelShape {
    */
   def checkConverters(shape: CaseClassShape, loader: ClassLoader): Boolean = {
     shape.fields.flatMap {
-      case FieldShape(_, _, _, FieldKind.Custom(fqcn, _, _, _, _, _), _, _, _, _, _, _, _, _) => Some(fqcn)
+      case FieldShape(_, _, _, FieldKind.Custom(fqcn, _, _, _, _, _), _, _, _, _, _, _, _, _, _) => Some(fqcn)
       case _ => None
     }.distinct.forall(fqcn => validateConverter(fqcn, loader))
   }
@@ -1550,9 +1721,8 @@ object ModelShape {
       if (shadowed) warn(s"discriminator '$d' on $binaryName is excluded in favor of the property with the same name")
       !shadowed
     }
-    // Java's "Invalid deserialization name": a quote/backslash-bearing alias can't be
-    // embedded in generated string literals — ignore it, the binary name serves $type
-    // dispatch (Java errors; the port degrades like the duplicate-alias handling)
+    // Java rejects a quote/backslash-bearing $type alias: the runtime writes it raw
+    // (FormatDescription.quotedTypeName), so the emitted JSON would not be valid
     val dsn = classOpts.deserializeName.filter { n =>
       val valid = !n.contains('"') && !n.contains('\\')
       if (!valid) warn(s"invalid deserialization name '$n' on $binaryName (contains quotes or escape chars); ignoring the name alias — the binary name is used for $$type dispatch")
@@ -1583,6 +1753,12 @@ object ModelShape {
     if (i == -1) "" else binaryName.substring(0, i)
   }
 
+  private def referenceName(binaryName: String): String = {
+    val pkg = packageName(binaryName)
+    val simple = scalaName(binaryName)
+    if (pkg.isEmpty) simple else s"$pkg.$simple"
+  }
+
   /**
    * Existential type arguments (`List[_]`, `Map[_, _]`, `Array[_]`) surface with the
    * scala.Any symbol and no runtime class — indistinguishable from an explicit `Any`
@@ -1590,7 +1766,13 @@ object ModelShape {
    */
   private def isExistentialArg(t: ru.Type): Boolean = t.typeSymbol.fullName == "scala.Any"
 
-  private def classifyScala(mirror: ru.Mirror, t: ru.Type, fieldName: String, probe: Option[DslJson[_]], mixins: Set[Class[_]], typeParams: Map[String, Int], classSym: ru.Symbol, converterRegistry: Map[String, ConverterRecord], visiting: Set[String] = Set.empty): FieldKind = {
+  /** A type argument that is the enclosing class's own type parameter — not renderable in a static lookup. */
+  private def isOwnTypeParam(t: ru.Type, typeParams: Map[String, Int], classSym: ru.Symbol): Boolean = {
+    val s = t.typeSymbol
+    s.isType && !s.isClass && typeParams.contains(s.name.decodedName.toString) && s.owner == classSym
+  }
+
+  private def classifyScala(mirror: ru.Mirror, t: ru.Type, fieldName: String, probe: Option[DslJson[_]], mixins: Set[Class[_]], typeParams: Map[String, Int], classSym: ru.Symbol, converterRegistry: Map[String, ConverterRecord], visiting: Set[String], scan: ScanOptions, usage: AnnotationUsage, unknownMode: String): FieldKind = {
     val sym = t.typeSymbol
     sym.fullName match {
       case "scala.Array" =>
@@ -1599,7 +1781,7 @@ object ModelShape {
             // Array[_]: Object element delegate, gated at runtime like a type-parameter array
             FieldKind.ArrayOf(FieldKind.Delegate("java.lang.Object", existential = true))
           case Some(e) =>
-            classifyScala(mirror, e, fieldName, probe, mixins, typeParams, classSym, converterRegistry, visiting) match {
+            classifyScala(mirror, e, fieldName, probe, mixins, typeParams, classSym, converterRegistry, visiting, scan, usage, unknownMode) match {
               case u: FieldKind.Unsupported => u
               case ok =>
                 // a type-parameter element can't be probed statically — the array delegate
@@ -1612,7 +1794,7 @@ object ModelShape {
         }
       case "scala.Option" =>
         t.typeArgs.headOption match {
-          case Some(inner) => classifyScala(mirror, inner, fieldName, probe, mixins, typeParams, classSym, converterRegistry, visiting) match {
+          case Some(inner) => classifyScala(mirror, inner, fieldName, probe, mixins, typeParams, classSym, converterRegistry, visiting, scan, usage, unknownMode) match {
             case u: FieldKind.Unsupported => u
             case ok => FieldKind.Option(ok)
           }
@@ -1624,7 +1806,7 @@ object ModelShape {
             // List[_]: Object element delegate — resolves through the runtime element
             // analyzers when in the chain, gated otherwise
             FieldKind.Collection(FieldKind.Delegate("java.lang.Object", existential = true), name)
-          case Some(inner) => classifyScala(mirror, inner, fieldName, probe, mixins, typeParams, classSym, converterRegistry, visiting) match {
+          case Some(inner) => classifyScala(mirror, inner, fieldName, probe, mixins, typeParams, classSym, converterRegistry, visiting, scan, usage, unknownMode) match {
             case u: FieldKind.Unsupported => u
             case ok => FieldKind.Collection(ok, name)
           }
@@ -1633,7 +1815,7 @@ object ModelShape {
       case "scala.collection.immutable.Map" if t.typeArgs.lengthCompare(2) == 0 =>
         def argKind(a: ru.Type): FieldKind =
           if (isExistentialArg(a)) FieldKind.Delegate("java.lang.Object", existential = true)
-          else classifyScala(mirror, a, fieldName, probe, mixins, typeParams, classSym, converterRegistry, visiting)
+          else classifyScala(mirror, a, fieldName, probe, mixins, typeParams, classSym, converterRegistry, visiting, scan, usage, unknownMode)
         (argKind(t.typeArgs.head), argKind(t.typeArgs(1))) match {
           case (ku: FieldKind.Unsupported, _) => ku
           case (_, vu: FieldKind.Unsupported) => vu
@@ -1648,12 +1830,21 @@ object ModelShape {
           FieldKind.TypeParam(typeParams(sym.name.decodedName.toString))
         else if (sym.isClass && sym.asClass.isCaseClass) {
           val nestedSym = sym.asClass
-          // cycle guard: a reference back into a shape being extracted — a recursive
-          // aggregate (the Instafin run overflowed the stack on exactly this) cannot be
-          // inlined; the field is unsupported and the class skips with the usual warning
-          if (visiting.contains(nestedSym.fullName))
-            FieldKind.Unsupported(s"recursive nested reference ${sym.fullName}")
-          else {
+          if (usage == AnnotationUsage.Explicit && !isAnnotatedModel(nestedSym, scan))
+            throw new CodegenErrorException(
+              s"Annotation usage is EXPLICIT, but '${nestedSym.fullName}' is used implicitly through the '$fieldName' property of ${classSym.fullName} — " +
+                "annotate it with @CompiledJson, ignore the property (@JsonAttribute(ignore = true)) or register a converter for it")
+          // a back-reference into the shape being extracted: extracting it recursively is what
+          // overflowed the stack on aggregates, so it becomes a lazy delegate (Java's
+          // Context.useLazyResolution)
+          if (visiting.contains(nestedSym.fullName)) {
+            val cycleArgs = t.typeArgs.map(arg => classifyScala(mirror, arg, fieldName, probe, mixins, typeParams, classSym, converterRegistry, visiting, scan, usage, unknownMode))
+            if (cycleArgs.exists(_.isInstanceOf[FieldKind.Unsupported]))
+              FieldKind.Unsupported(s"type argument of ${sym.fullName} is not supported by the converter generator")
+            else if (nestedSym.typeParams.isEmpty && cycleArgs.nonEmpty)
+              FieldKind.Unsupported(s"recursive ${sym.fullName} is not generic but was referenced with type arguments")
+            else FieldKind.LazyNested(referenceName(nestedSym.fullName.toString), cycleArgs)
+          } else {
             // nested shapes only serve as delegate references, but honor their own @CompiledJson options
             val nestedOptions = nestedSym.annotations.find(_.toString.startsWith("com.dslplatform.json.CompiledJson")) match {
               case Some(a) => readCompiledJson(a, nestedSym.fullName)
@@ -1661,16 +1852,28 @@ object ModelShape {
             }
             // type arguments classify in the same context — they may reference the
             // enclosing class's type parameters
-            val argKinds = t.typeArgs.map(arg => classifyScala(mirror, arg, fieldName, probe, mixins, typeParams, classSym, converterRegistry, visiting))
+            val classifiedArgs = t.typeArgs.map(arg => classifyScala(mirror, arg, fieldName, probe, mixins, typeParams, classSym, converterRegistry, visiting, scan, usage, unknownMode))
+            // the runtime's tuple analyzer serves an existential element through an Object
+            // delegate — classify it that way (like List[_]) instead of failing the class
+            val argKinds =
+              if (nestedSym.fullName.toString.startsWith(TupleNamePrefix) && t.typeArgs.exists(isExistentialArg))
+                classifiedArgs.zip(t.typeArgs).map {
+                  // an existential element classifies as anything (Object delegate, lazy
+                  // delegate, …) — the tuple element is resolved through the runtime's
+                  // Object converter either way, so map it unconditionally
+                  case (_, a) if isExistentialArg(a) => FieldKind.Delegate("java.lang.Object", existential = true)
+                  case (k, _) => k
+                }
+              else classifiedArgs
             // nested shapes extract without the loader — converter defaults do not apply inside them
-            nestedOptions.flatMap(extractCase(mirror, nestedSym, nestedSym.fullName, _, probe, mixins, "WARNING", null, converterRegistry, visiting + nestedSym.fullName)) match {
+            nestedOptions.flatMap(extractCase(mirror, nestedSym, nestedSym.fullName, _, probe, mixins, "WARNING", null, converterRegistry, visiting + nestedSym.fullName, scan, usage)) match {
               case Some(s) =>
-                if (argKinds.isEmpty) FieldKind.Nested(s"${s.packageName}.${s.scalaName}", s)
+                if (argKinds.isEmpty) FieldKind.Nested(referenceName(s.binaryName), s)
                 else if (argKinds.exists(_.isInstanceOf[FieldKind.Unsupported]))
                   FieldKind.Unsupported(s"type argument of ${sym.fullName} is not supported by the converter generator")
                 else if (nestedSym.typeParams.isEmpty)
                   FieldKind.Unsupported(s"nested ${sym.fullName} is not generic but was referenced with type arguments")
-                else FieldKind.Nested(s"${s.packageName}.${s.scalaName}", s, argKinds)
+                else FieldKind.Nested(referenceName(s.binaryName), s, argKinds)
               case None => FieldKind.Unsupported(s"nested ${sym.fullName} is not an extractable case class")
             }
           }
@@ -1694,14 +1897,84 @@ object ModelShape {
             // sealed-trait enums resolve through the runtime analyzer (probe-validated);
             // other unrenderable types stay with runtime reflection
             val rc = try mirror.runtimeClass(t) catch { case _: Throwable => null }
-            if (rc != null && mixins.contains(rc)) FieldKind.Delegate(renderType(t))
+            // the probe cannot resolve a class whose converter is still being generated, so a
+            // back-reference is recognised structurally here too — lazily, like the case-class one
+            if (visiting.contains(sym.fullName)) FieldKind.LazyNested(referenceName(sym.fullName.toString))
+            else if (rc != null && mixins.contains(rc)) FieldKind.Delegate(renderType(t))
             else if (rc != null && rc.isEnum) FieldKind.Delegate(renderType(t))
             else if (rc != null && isSealedTraitEnum(mirror, rc) && probeResolvable(probe, mirror, t)) FieldKind.Delegate(renderType(t))
-            else if (sym.isAbstract || PrimitiveNames.contains(sym.fullName)) FieldKind.Unsupported(t.toString)
-            else if (!probeResolvable(probe, mirror, t)) FieldKind.Unsupported(s"type ${t.toString} has no registered converter")
+            else if (PrimitiveNames.contains(sym.fullName)) FieldKind.Unsupported(t.toString)
+            else if (sym.isAbstract)
+              // Java keeps abstract-typed fields (traits, polymorphic bases) as
+              // runtime-resolved delegates — the type is preserved verbatim in the emitted
+              // code and a converter registered for it resolves at runtime; dropping the
+              // field would lose it from the wire contract
+              if (unknownMode == "ERROR" || t.typeArgs.exists(a => isOwnTypeParam(a, typeParams, classSym)))
+                // the emitted classOf expression cannot carry the class's own type parameter
+                FieldKind.Unsupported(t.toString)
+              else {
+                if (unknownMode == "WARNING")
+                  warn(s"converter for ${classSym.fullName}: field '$fieldName: type ${t}' is abstract — generated as a runtime-resolved delegate")
+                FieldKind.LazyNested(renderType(t))
+              }
+            else if (!probeResolvable(probe, mirror, t))
+              if (usage == AnnotationUsage.NonJavaOrScala && isLibraryType(sym))
+                throw new CodegenErrorException(
+                  s"Annotation usage is NON_JAVA_OR_SCALA, but '${t.toString}' (property '$fieldName' of ${classSym.fullName}) has no registered converter — " +
+                    "JDK and Scala-library types must bring their own")
+              else if (unknownMode == "ERROR")
+                FieldKind.Unsupported(s"type ${t.toString} has no registered converter")
+              else if (t.typeArgs.exists(a => isOwnTypeParam(a, typeParams, classSym)))
+                // the emitted classOf expression cannot carry the class's own type parameter
+                FieldKind.Unsupported(s"type ${t.toString} has no registered converter")
+              else {
+                // Java keeps the field and emits a runtime lookup — a converter may still be
+                // registered after generation; lazy so a missing one fails on first use of the
+                // field, not on construction. The declared type is preserved verbatim in the
+                // lookup (type arguments erase for the classOf, as in Java's delegate)
+                if (unknownMode == "WARNING")
+                  warn(s"converter for ${classSym.fullName}: field '$fieldName: type ${t}' has no registered converter — generated as a runtime-resolved delegate")
+                FieldKind.LazyNested(renderType(t))
+              }
             else FieldKind.Delegate(renderType(t))
         }
     }
+  }
+
+  /**
+   * Shapes reachable as nested delegates, through containers too — the IMPLICIT candidates.
+   * Roots included; the caller drops the ones it emits anyway.
+   */
+  def referencedShapes(shapes: Seq[CaseClassShape]): Seq[CaseClassShape] = {
+    val found = scala.collection.mutable.LinkedHashMap.empty[String, CaseClassShape]
+    val seen = scala.collection.mutable.Set.empty[String]
+    def walkKind(kind: FieldKind): Unit = kind match {
+      case FieldKind.Nested(_, s, args) => add(s); args.foreach(walkKind)
+      case FieldKind.Option(inner) => walkKind(inner)
+      case FieldKind.Collection(el, _) => walkKind(el)
+      case FieldKind.Map2(k, v) => walkKind(k); walkKind(v)
+      case FieldKind.ArrayOf(el) => walkKind(el)
+      case _ =>
+    }
+    def add(s: CaseClassShape): Unit =
+      if (seen.add(s.binaryName)) {
+        found(s.binaryName) = s
+        s.fields.foreach(f => walkKind(f.kind))
+      }
+    shapes.foreach(add)
+    found.values.toSeq
+  }
+
+  private def isAnnotatedModel(sym: ru.Symbol, scan: ScanOptions): Boolean = {
+    val anns = try sym.annotations.map(_.toString).toSeq catch { case _: Throwable => Seq.empty[String] }
+    anns.exists(a => a.startsWith("com.dslplatform.json.CompiledJson")) ||
+      (scan.jackson && anns.exists(_.startsWith("com.fasterxml.jackson.annotation.JsonCreator"))) ||
+      (scan.jsonb && anns.exists(_.startsWith("javax.json.bind.annotation.JsonbCreator")))
+  }
+
+  private def isLibraryType(sym: ru.Symbol): Boolean = {
+    val name = sym.fullName.toString
+    name.startsWith("java.") || name.startsWith("scala.")
   }
 
   /**

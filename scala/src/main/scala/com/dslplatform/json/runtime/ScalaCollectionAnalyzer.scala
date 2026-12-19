@@ -40,9 +40,19 @@ object ScalaCollectionAnalyzer {
     manifest: Type,
     element: Type,
     collection: Class[_],
-    json: DslJson[_]): Option[ArrayBufferDecoder[_]] = {
+    json: DslJson[_]): Option[JsonReader.ReadObject[_]] = {
 
-    if (!classOf[scala.collection.Iterable[_]].isAssignableFrom(collection)) None
+    // Iterator is not an Iterable, so it gets no ScalaConversionMapping entry — it has its
+    // own decoder, which parses elements on demand instead of into a buffer
+    if (classOf[scala.collection.Iterator[_]].isAssignableFrom(collection)) {
+      Option(json.tryFindReader(element)) match {
+        case Some(reader: JsonReader.ReadObject[Any @unchecked]) =>
+          val decoder = new IteratorDecoder[Any](reader, json)
+          json.registerReader(manifest, decoder)
+          Some(decoder)
+        case _ => None
+      }
+    } else if (!classOf[scala.collection.Iterable[_]].isAssignableFrom(collection)) None
     else {
       Option(json.tryFindReader(element)) match {
         case Some(reader: JsonReader.ReadObject[Any @unchecked]) =>
@@ -65,7 +75,8 @@ object ScalaCollectionAnalyzer {
   )
 
   private def analyzeEncoding(manifest: Type, element: Type, collection: Class[_], json: DslJson[_]) = {
-    if (!classOf[scala.collection.Iterable[_]].isAssignableFrom(collection)) None
+    if (!classOf[scala.collection.Iterable[_]].isAssignableFrom(collection) &&
+        !classOf[scala.collection.Iterator[_]].isAssignableFrom(collection)) None
     else {
       if (classOf[AnyRef] == element) {
         val encoder = new IterableEncoder[Any](json, None)

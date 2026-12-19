@@ -45,3 +45,10 @@ case class TNullableExempt(
   @JsonAttribute(nullable = false) i: Int,
   @JsonAttribute(nullable = false) o: Option[String]
 )
+
+// nullable = true on a generated nested class: its reader rejects JSON null, so the delegate
+// call needs a guard
+@CompiledJson
+case class TNullableNestedRef(
+  @JsonAttribute(nullable = true) inner: TInner = null
+)

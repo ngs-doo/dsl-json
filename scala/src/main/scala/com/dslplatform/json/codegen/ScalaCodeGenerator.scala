@@ -114,7 +114,7 @@ object ScalaCodeGenerator {
       // the module wire name drops the trailing '$' of the module binary name
       val implWireName = if (impl.isModule) valueRef(impl) else impl.binaryName
       val typeName = if (mixin.nameAliases) impl.deserializeName.getOrElse(implWireName) else implWireName
-      s"""      if (${cond.mkString(" && ")}) Some(new FormatDescription(classOf[$implFq$implTargs], $objArg, $arrArg, $ofArg, "$typeName", json).asInstanceOf[FormatDescription[$fq]]) else None"""
+      s"""      if (${cond.mkString(" && ")}) Some(new FormatDescription(classOf[$implFq$implTargs], $objArg, $arrArg, $ofArg, ${strLit(typeName)}, json).asInstanceOf[FormatDescription[$fq]]) else None"""
     }
     sb.append(s"    val descs = List[Option[FormatDescription[$fq]]](\n")
     sb.append(parts.mkString(",\n"))
@@ -136,7 +136,7 @@ object ScalaCodeGenerator {
           sb.append("    })\n")
       }
     } else {
-      val discArg = mixin.discriminator.map(d => s""""$d", """).getOrElse("")
+      val discArg = mixin.discriminator.map(d => s"""${strLit(d)}, """).getOrElse("")
       sb.append("    if (descs.nonEmpty) {\n")
       sb.append(s"      val description = new MixinDescription(classOf[$fq], json, ${discArg}descs.toArray)\n")
       sb.append(s"      json.registerReader(classOf[$fq], new StrictReader(description))\n")
@@ -173,9 +173,11 @@ object ScalaCodeGenerator {
     val delegateIndex: Map[String, Int] = delegates.map(javaTypeExpr).zipWithIndex.toMap
 
     val sb = new StringBuilder
-    sb.append(s"package ${shape.packageName}\n\n")
+    // a default-package model has no package clause to emit (the mixin path guards the same case)
+    if (shape.packageName.nonEmpty) sb.append(s"package ${shape.packageName}\n\n")
     // generic factories need it too: an unresolvable delegate fails converter construction
-    val needsConfigurationException = shape.typeParameters.nonEmpty || shape.fields.exists(f => isStrict(f) && canBeNullKind(f.kind))
+    val needsConfigurationException = shape.typeParameters.nonEmpty || hasLazyDelegates(delegates) ||
+      shape.fields.exists(f => isStrict(f) && canBeNullKind(f.kind))
     val importList =
       if (needsConfigurationException) "BoolConverter, Configuration, ConfigurationException, DslJson, JsonReader, JsonWriter, NumberConverter, StringConverter"
       else "BoolConverter, Configuration, DslJson, JsonReader, JsonWriter, NumberConverter, StringConverter"
@@ -195,18 +197,25 @@ object ScalaCodeGenerator {
     // ---- Configuration class ----
     sb.append(s"class $converterName extends Configuration {\n")
     sb.append("  override def configure(json: DslJson[_]): Unit = {\n")
-    delegates.zipWithIndex.foreach { case (k, i) =>
+    // lazy delegates are resolved by the converter classes, not here — the re-entrancy guard
+    val eager = delegates.zipWithIndex.filterNot { case (k, _) => isLazyDelegate(k) }
+    eager.foreach { case (k, i) =>
       val t = scalaTypeName(k)
       val expr = javaTypeExpr(k)
-      sb.append(s"    val delegateReader$i: ReadObject[$t] = json.tryFindReader($expr).asInstanceOf[ReadObject[$t]]\n")
-      sb.append(s"    val delegateWriter$i: WriteObject[$t] = json.tryFindWriter($expr).asInstanceOf[WriteObject[$t]]\n")
+      sb.append(s"    val delegateReader$i: ReadObject[$t] = ${delegateLookup(k, expr, reading = true)}.asInstanceOf[ReadObject[$t]]\n")
+      sb.append(s"    val delegateWriter$i: WriteObject[$t] = ${delegateLookup(k, expr, reading = false)}.asInstanceOf[WriteObject[$t]]\n")
     }
-    val conds = delegates.indices.map(i => s"delegateReader$i != null && delegateWriter$i != null")
-    val readerArgs = delegates.indices.map(i => s"delegateReader$i").mkString(", ")
-    val writerArgs = delegates.indices.map(i => s"delegateWriter$i").mkString(", ")
+    // a class resolving lazy delegates itself takes json as well
+    val readerArgs = eager.map { case (_, i) => s"delegateReader$i" }.mkString(", ")
+    val readerCtor = {
+      val args = (if (hasLazyDelegates(delegates)) Seq("json") else Nil) ++ (if (readerArgs.nonEmpty) Seq(readerArgs) else Nil)
+      if (args.isEmpty) "" else s"(${args.mkString(", ")})"
+    }
+    val conds = eager.map { case (_, i) => s"delegateReader$i != null && delegateWriter$i != null" }
+    val writerArgs = eager.map { case (_, i) => s"delegateWriter$i" }.mkString(", ")
     if (dual) {
       // both formats: register a FormatDescription dispatching on '{' / '[' like the Java processor does
-      val gate = delegates.nonEmpty
+      val gate = conds.nonEmpty
       if (gate) sb.append(s"    if (${conds.mkString(" && ")}) {\n")
       val pad = if (gate) "      " else "    "
       val extra = if (gate) s", $readerArgs, $writerArgs" else ""
@@ -214,29 +223,29 @@ object ScalaCodeGenerator {
       sb.append(s"${pad}val arrayConverter = new TArrayFormatConverter(json$extra)\n")
       val objectFirst = if (shape.formats.headOption.contains("OBJECT")) "true" else "false"
       val selfAlias = shape.deserializeName.getOrElse(simple)
-      sb.append(s"""${pad}val description = new FormatDescription(classOf[$typeFq], objectConverter, arrayConverter, $objectFirst, "$selfAlias", json)\n""")
+      sb.append(s"""${pad}val description = new FormatDescription(classOf[$typeFq], objectConverter, arrayConverter, $objectFirst, ${strLit(selfAlias)}, json)\n""")
       sb.append(s"${pad}json.registerReader(classOf[$typeFq], description)\n")
       sb.append(s"${pad}json.registerWriter(classOf[$typeFq], description)\n")
       if (gate) sb.append("    }\n")
-    } else if (delegates.isEmpty) {
+    } else if (eager.isEmpty) {
       if (bindable) {
         // instance reuse: the reader doubles as the binder (Java's FormatConverter +
         // BindObject pattern) — reader.next(Type, instance) binds into the given instance
-        sb.append(s"    val __reader = new ${declName}Reader\n")
+        sb.append(s"    val __reader = new ${declName}Reader$readerCtor\n")
         sb.append(s"    json.registerReader(classOf[$typeFq], __reader)\n")
         sb.append(s"    json.registerBinder(classOf[$typeFq], __reader)\n")
-      } else sb.append(s"    json.registerReader(classOf[$typeFq], new ${declName}Reader)\n")
+      } else sb.append(s"    json.registerReader(classOf[$typeFq], new ${declName}Reader$readerCtor)\n")
       sb.append(s"    json.registerWriter(classOf[$typeFq], new ${declName}Writer(json))\n")
     } else {
       sb.append(s"    if (${conds.mkString(" && ")}) {\n")
       if (bindable) {
-        sb.append(s"      val __reader = new ${declName}Reader($readerArgs)\n")
+        sb.append(s"      val __reader = new ${declName}Reader$readerCtor\n")
         sb.append(s"      json.registerReader(classOf[$typeFq], __reader)\n")
         sb.append(s"      json.registerBinder(classOf[$typeFq], __reader)\n")
       } else {
-        sb.append(s"      json.registerReader(classOf[$typeFq], new ${declName}Reader($readerArgs))\n")
+        sb.append(s"      json.registerReader(classOf[$typeFq], new ${declName}Reader$readerCtor)\n")
       }
-      sb.append(s"      json.registerWriter(classOf[$typeFq], new ${declName}Writer(json, $writerArgs))\n")
+      sb.append(s"      json.registerWriter(classOf[$typeFq], new ${declName}Writer(json${if (writerArgs.nonEmpty) s", $writerArgs" else ""}))\n")
       sb.append("    }\n")
     }
     if (dual) {
@@ -283,17 +292,18 @@ object ScalaCodeGenerator {
   private def emitMixinFactories(sb: StringBuilder, shape: CaseClassShape, fq: String, delegates: Seq[FieldKind]): Unit = {
     val hasObject = shape.formats.isEmpty || shape.formats.contains("OBJECT")
     val hasArray = shape.formats.contains("ARRAY")
-    val args = (delegates.indices.map(i => s"delegateReader$i") ++ delegates.indices.map(i => s"delegateWriter$i")).mkString(", ")
-    val conds = delegates.indices.map(i => s"delegateReader$i != null && delegateWriter$i != null")
+    val eager = delegates.zipWithIndex.filterNot { case (k, _) => isLazyDelegate(k) }
+    val args = (eager.map { case (_, i) => s"delegateReader$i" } ++ eager.map { case (_, i) => s"delegateWriter$i" }).mkString(", ")
+    val conds = eager.map { case (_, i) => s"delegateReader$i != null && delegateWriter$i != null" }
     def factory(name: String, converter: String): Unit = {
       sb.append(s"  def $name(json: DslJson[_]): FormatConverter[$fq] = {\n")
-      delegates.zipWithIndex.foreach { case (k, i) =>
+      eager.foreach { case (k, i) =>
         val t = scalaTypeName(k)
         val expr = javaTypeExpr(k)
-        sb.append(s"    val delegateReader$i: ReadObject[$t] = json.tryFindReader($expr).asInstanceOf[ReadObject[$t]]\n")
-        sb.append(s"    val delegateWriter$i: WriteObject[$t] = json.tryFindWriter($expr).asInstanceOf[WriteObject[$t]]\n")
+        sb.append(s"    val delegateReader$i: ReadObject[$t] = ${delegateLookup(k, expr, reading = true)}.asInstanceOf[ReadObject[$t]]\n")
+        sb.append(s"    val delegateWriter$i: WriteObject[$t] = ${delegateLookup(k, expr, reading = false)}.asInstanceOf[WriteObject[$t]]\n")
       }
-      if (delegates.isEmpty) sb.append(s"    new $converter(json)\n")
+      if (conds.isEmpty) sb.append(s"    new $converter(json)\n")
       else sb.append(s"    if (${conds.mkString(" && ")}) new $converter(json, $args) else null\n")
       sb.append("  }\n")
     }
@@ -310,7 +320,7 @@ object ScalaCodeGenerator {
    * to the runtime analyzers. Formats: OBJECT-only, ARRAY-only (direct) and dual (per-
    * manifest FormatDescription dispatching on '{' / '['; writes go to the primary format).
    */
-  private def emitGeneric(sb: StringBuilder, shape: CaseClassShape, converterName: String, fq: String, delegates: Seq[FieldKind], delegateIndex: Map[String, Int], mixinParticipant: Boolean = false): Unit = {
+  private def emitGeneric(sb: StringBuilder, shape: CaseClassShape, converterName: String, fq: String, delegates: Seq[FieldKind], delegateIndex: Map[String, Int], mixinParticipant: Boolean): Unit = {
     val targs = shape.typeParameters.map(_ => "_").mkString(", ")
     sb.append(s"class $converterName extends Configuration {\n")
     sb.append("  override def configure(json: DslJson[_]): Unit = {\n")
@@ -339,7 +349,7 @@ object ScalaCodeGenerator {
       // the primary format, mirroring the non-generic dual registration
       val objectFirst = if (shape.formats.headOption.contains("OBJECT")) "true" else "false"
       val selfAlias = shape.deserializeName.getOrElse(shape.scalaName)
-      sb.append(s"""        new FormatDescription(manifest, new TObjectFormatConverter(json, actualTypes), new TArrayFormatConverter(json, actualTypes), $objectFirst, "$selfAlias", json)
+      sb.append(s"""        new FormatDescription(manifest, new TObjectFormatConverter(json, actualTypes), new TArrayFormatConverter(json, actualTypes), $objectFirst, ${strLit(selfAlias)}, json)
 """)
     } else if (hasArray) {
       // ARRAY-only: the array converter serves the lookup directly (no dispatch), like
@@ -386,9 +396,10 @@ object ScalaCodeGenerator {
   // ---- object format reader ----
 
   private def emitObjectReader(sb: StringBuilder, shape: CaseClassShape, fq: String, simple: String, delegates: Seq[FieldKind], delegateIndex: Map[String, Int], bindable: Boolean): Unit = {
-    val readerParams = readerParamList(delegates).mkString(", ")
+    val readerParams = readerClassParams(delegates)
     val withBind = if (bindable) s" with JsonReader.BindObject[$fq]" else ""
     sb.append(s"class ${simple}Reader(${if (readerParams.isEmpty) "" else readerParams}) extends ReadObject[$fq]$withBind {\n")
+    sb.append(lazyDelegateDecls(delegates, "  "))
     if (bindable) {
       // Java's FormatConverter pattern: read binds into a fresh instance, bind fills the
       // given one — the property loop is shared (objectParseBody in bind mode)
@@ -441,7 +452,9 @@ object ScalaCodeGenerator {
     mandatoryFields.foreach(f => sb.append(s"    var __seen_${f.name} = false\n"))
     sb.append("    if (reader.last() != '}') {\n")
     val unknownCase = unknownStmt(shape)
-    val entries = scala.collection.mutable.ArrayBuffer.empty[(Int, String, String)]
+    // (hash, wire name, read body, fullMatch) — the hash groups the case labels, the flag says
+    // whether the name must still be verified
+    val entries = scala.collection.mutable.ArrayBuffer.empty[(Int, String, String, Boolean)]
     shape.fields.foreach { f =>
       val target = if (shape.isCase || shape.ctorArgs.nonEmpty || shape.factory.nonEmpty || shape.creatorArgs.nonEmpty || shape.builder.isDefined) ident(f.name) else s"inst.${ident(f.name)}"
       val seenSet = if (f.mandatory) s"__seen_${f.name} = true; " else ""
@@ -450,27 +463,32 @@ object ScalaCodeGenerator {
         if (w != scalaTypeName(f.kind)) s".asInstanceOf[$w]" else ""
       } else ""
       val body = s"$seenSet reader.getNextToken(); ${nullCheck(f)}$target = ${readExpr(f, delegateIndex, bindMode, target)}$assignCast; reader.getNextToken()"
-      (f.jsonName +: f.altNames).foreach(n => entries += ((fnv32(n), n, body)))
+      (f.jsonName +: f.altNames).foreach(n => entries += ((fnv32(n), n, body, f.fullMatch)))
     }
-    shape.discriminator.foreach(d => entries += ((fnv32(d), d, hintBody(shape))))
+    // hintBody verifies the hint's own value, so no group check is needed
+    shape.discriminator.foreach(d => entries += ((fnv32(d), d, hintBody(shape), false)))
     val order = scala.collection.mutable.ArrayBuffer.empty[Int]
-    val byHash = scala.collection.mutable.HashMap.empty[Int, scala.collection.mutable.ArrayBuffer[(String, String)]]
-    entries.foreach { case (h, n, b) =>
+    val byHash = scala.collection.mutable.HashMap.empty[Int, scala.collection.mutable.ArrayBuffer[(String, String, Boolean)]]
+    entries.foreach { case (h, n, b, e) =>
       if (!byHash.contains(h)) order += h
-      byHash.getOrElseUpdate(h, scala.collection.mutable.ArrayBuffer.empty[(String, String)]) += ((n, b))
+      byHash.getOrElseUpdate(h, scala.collection.mutable.ArrayBuffer.empty[(String, String, Boolean)]) += ((n, b, e))
     }
     sb.append("      def bindAttr(nameHash: Int): Unit = nameHash match {\n")
     order.foreach { h =>
       val distinctEntries = byHash(h).distinct
-      if (distinctEntries.length == 1) {
+      val bodies = distinctEntries.map(_._2).distinct
+      // the hash decides while it is unambiguous; several names behind it (alternative names or
+      // a collision) or a fullMatch property verify the wire names on top
+      val verify = distinctEntries.length > 1 || distinctEntries.exists(_._3)
+      if (!verify) {
         sb.append(s"""        case $h => { ${distinctEntries.head._2} }\n""")
-      } else if (distinctEntries.map(_._2).distinct.length == 1) {
-        val conds = distinctEntries.map(_._1).map(n => s"""reader.wasLastName("$n")""").mkString(" || ")
+      } else if (bodies.length == 1) {
+        val conds = distinctEntries.map(_._1).map(n => s"""reader.wasLastName(${strLit(n)})""").mkString(" || ")
         sb.append(s"""        case $h => { if ($conds) { ${distinctEntries.head._2} } else { $unknownCase } }\n""")
       } else {
-        val chain = distinctEntries.zipWithIndex.map { case ((n, b), i) =>
+        val chain = distinctEntries.zipWithIndex.map { case ((n, b, _), i) =>
           val kw = if (i == 0) "if" else "else if"
-          s"""$kw(reader.wasLastName("$n")) { $b }"""
+          s"""$kw(reader.wasLastName(${strLit(n)})) { $b }"""
         }.mkString(" ")
         sb.append(s"""        case $h => { $chain else { $unknownCase } }\n""")
       }
@@ -560,20 +578,63 @@ object ScalaCodeGenerator {
 
   private def emitHintWrite(sb: StringBuilder, shape: CaseClassShape, resetFirst: Boolean): Unit =
     shape.discriminator.foreach { d =>
-      sb.append(s"""      writer.writeAscii("\\"$d\\":\\"${hintValue(shape)}\\"")\n""")
+      // both halves are plain text, so the pair escapes as one literal
+      sb.append(s"""      writer.writeAscii(${strLit(s"\"${jsonEscaped(d)}\":\"${jsonEscaped(hintValue(shape))}\"")})\n""")
       if (resetFirst) sb.append("      first = false\n")
     }
 
   private def hintBody(shape: CaseClassShape): String =
     if (shape.onUnknown == "FAIL") {
-      val name = hintValue(shape)
-      s"""reader.getNextToken(); reader.calcHash(); if (!reader.wasLastName("$name")) throw reader.newParseErrorWith("Unknown property detected", reader.getLastName.length + 3, "", "Unknown property detected", reader.getLastName, ""); reader.getNextToken()"""
+      val name = strLit(hintValue(shape))
+      s"""reader.getNextToken(); reader.calcHash(); if (!reader.wasLastName($name)) throw reader.newParseErrorWith("Unknown property detected", reader.getLastName.length + 3, "", "Unknown property detected", reader.getLastName, ""); reader.getNextToken()"""
     } else "reader.getNextToken(); reader.skip()"
 
   private def unknownStmt(shape: CaseClassShape): String =
     if (shape.onUnknown == "FAIL")
       """val __unknown = reader.getLastName; throw reader.newParseErrorWith("Unknown property detected", __unknown.length + 3, "", "Unknown property detected", __unknown, "")"""
     else "reader.getNextToken(); reader.skip()"
+
+  /**
+   * A Scala string literal for an annotation-supplied name, which can carry quotes, backslashes
+   * or control characters that would otherwise end the literal.
+   */
+  private def strLit(s: String): String = {
+    val sb = new StringBuilder(s.length + 8)
+    sb.append('"')
+    s.foreach {
+      case '\\' => sb.append("\\\\")
+      case '"' => sb.append("\\\"")
+      case '\n' => sb.append("\\n")
+      case '\r' => sb.append("\\r")
+      case '\t' => sb.append("\\t")
+      case '\b' => sb.append("\\b")
+      case '\f' => sb.append("\\f")
+      case c if c < 0x20 => sb.append("\\u").append(String.format("%04x", c.toInt))
+      case c => sb.append(c)
+    }
+    sb.append('"')
+    sb.toString
+  }
+
+  /**
+   * JSON escaping for a name going on the wire — the reader decodes it back to the same name, so
+   * dispatch still lines up. Java writes the raw name here, which is not valid JSON.
+   */
+  private def jsonEscaped(s: String): String = {
+    val sb = new StringBuilder(s.length + 8)
+    s.foreach {
+      case '\\' => sb.append("\\\\")
+      case '"' => sb.append("\\\"")
+      case '\n' => sb.append("\\n")
+      case '\r' => sb.append("\\r")
+      case '\t' => sb.append("\\t")
+      case '\b' => sb.append("\\b")
+      case '\f' => sb.append("\\f")
+      case c if c < 0x20 => sb.append("\\u").append(String.format("%04x", c.toInt))
+      case c => sb.append(c)
+    }
+    sb.toString
+  }
 
   private def fnv32(name: String): Int = {
     val bytes = name.getBytes(StandardCharsets.UTF_8)
@@ -590,6 +651,7 @@ object ScalaCodeGenerator {
   private def emitObjectWriter(sb: StringBuilder, shape: CaseClassShape, fq: String, simple: String, delegates: Seq[FieldKind], delegateIndex: Map[String, Int]): Unit = {
     val writerParams = ("json: DslJson[_]" +: writerParamList(delegates)).mkString(", ")
     sb.append(s"class ${simple}Writer($writerParams) extends WriteObject[$fq] {\n")
+    sb.append(lazyDelegateDecls(delegates, "  "))
     val (omit, always) = policyFlags(shape)
     sb.append(s"  private val omitDefaults = $omit\n")
     sb.append(s"  private val alwaysSerialize = $always\n")
@@ -610,7 +672,7 @@ object ScalaCodeGenerator {
     val writeOrder = shape.fields.sortBy(f => if (f.index != -1) f.index else Int.MaxValue)
     writeOrder.foreach { f =>
       val wroteSuffix = if (fullParam.isDefined) "; wrote = true" else ""
-      val body = s"""writeSep(); writer.writeAscii("\\"${f.jsonName}\\":"); ${writeValue(f, delegateIndex)}$wroteSuffix"""
+      val body = s"""writeSep(); writer.writeAscii(${strLit(s"\"${jsonEscaped(f.jsonName)}\":")}); ${writeValue(f, delegateIndex)}$wroteSuffix"""
       val cond = f.kind match {
         case FieldKind.Inline(s) if s.primitive => s"!omitDefaults || instance.${ident(f.name)} != ${s.init}"
         case _ => s"instance.${ident(f.name)} != null || alwaysSerialize"
@@ -634,8 +696,9 @@ object ScalaCodeGenerator {
   }
 
   private def emitArrayReader(sb: StringBuilder, shape: CaseClassShape, fq: String, simple: String, delegates: Seq[FieldKind], delegateIndex: Map[String, Int]): Unit = {
-    val readerParams = readerParamList(delegates).mkString(", ")
+    val readerParams = readerClassParams(delegates)
     sb.append(s"class ${simple}Reader(${if (readerParams.isEmpty) "" else readerParams}) extends ReadObject[$fq] {\n")
+    sb.append(lazyDelegateDecls(delegates, "  "))
     sb.append(s"  override def read(reader: JsonReader[_]): $fq = {\n")
     sb.append("    if (reader.last() != '[') throw reader.newParseError(\"Expecting '[' for object start\")\n")
     arrayReadBody(sb, shape, fq, delegateIndex)
@@ -676,6 +739,7 @@ object ScalaCodeGenerator {
   private def emitArrayWriter(sb: StringBuilder, shape: CaseClassShape, fq: String, simple: String, delegates: Seq[FieldKind], delegateIndex: Map[String, Int]): Unit = {
     val writerParams = ("json: DslJson[_]" +: writerParamList(delegates)).mkString(", ")
     sb.append(s"class ${simple}Writer($writerParams) extends WriteObject[$fq] {\n")
+    sb.append(lazyDelegateDecls(delegates, "  "))
     sb.append(s"  override def write(writer: JsonWriter, instance: $fq): Unit = {\n")
     sb.append("    if (instance == null) writer.writeNull()\n")
     sb.append("    else {\n")
@@ -704,6 +768,7 @@ object ScalaCodeGenerator {
       emitGenericConverterPreamble(sb, shape, fq, delegates)
     } else {
       sb.append(s"class TObjectFormatConverter(${converterParams(delegates)}) extends FormatConverter[$fq] {\n")
+      sb.append(lazyDelegateDecls(delegates, "  "))
     }
     // generic models are referenced with existential type arguments: the converter serves
     // every instantiation, the actual ones arrive via actualTypes at construction
@@ -768,8 +833,11 @@ object ScalaCodeGenerator {
       delegates.zipWithIndex.foreach { case (k, i) =>
         val t = scalaTypeName(k)
         val expr = javaTypeExpr(k)
-        sb.append(s"""  private val delegateReader$i: ReadObject[$t] = { val r = json.tryFindReader($expr).asInstanceOf[ReadObject[$t]]; if (r == null) throw new ConfigurationException("Unable to find reader for delegate $expr") ; r }""").append("\n")
-        sb.append(s"""  private val delegateWriter$i: WriteObject[$t] = { val r = json.tryFindWriter($expr).asInstanceOf[WriteObject[$t]]; if (r == null) throw new ConfigurationException("Unable to find writer for delegate $expr") ; r }""").append("\n")
+        // the factory constructs per manifest, so a self-reference resolved here would hit the
+        // re-entrancy guard
+        val lazyPrefix = if (isLazyDelegate(k)) "lazy " else ""
+        sb.append(s"""  private ${lazyPrefix}val delegateReader$i: ReadObject[$t] = { val r = ${delegateLookup(k, expr, reading = true)}.asInstanceOf[ReadObject[$t]]; if (r == null) throw new ConfigurationException("Unable to find reader for delegate $expr") ; r }""").append("\n")
+        sb.append(s"""  private ${lazyPrefix}val delegateWriter$i: WriteObject[$t] = { val r = ${delegateLookup(k, expr, reading = false)}.asInstanceOf[WriteObject[$t]]; if (r == null) throw new ConfigurationException("Unable to find writer for delegate $expr") ; r }""").append("\n")
       }
       // ctor defaults of a generic class are polymorphic companion getters scalac cannot
       // resolve from emitted code: the closure resolves the static forwarder once (the
@@ -791,6 +859,7 @@ object ScalaCodeGenerator {
       emitGenericConverterPreamble(sb, shape, fq, delegates)
     } else {
       sb.append(s"class TArrayFormatConverter(${converterParams(delegates)}) extends FormatConverter[$fq] {\n")
+      sb.append(lazyDelegateDecls(delegates, "  "))
     }
     val modelTpe = if (generic) s"$fq[$targs]" else fq
     sb.append(s"  override def read(reader: JsonReader[_]): $modelTpe = {\n")
@@ -825,15 +894,76 @@ object ScalaCodeGenerator {
     ("json: DslJson[_]" +: (readerParamList(delegates) ++ writerParamList(delegates))).mkString(", ")
 
   private def readerParamList(delegates: Seq[FieldKind]): Seq[String] =
-    delegates.zipWithIndex.map { case (k, i) => s"delegateReader$i: ReadObject[${scalaTypeName(k)}]" }
+    delegates.zipWithIndex.collect { case (k, i) if !isLazyDelegate(k) => s"delegateReader$i: ReadObject[${scalaTypeName(k)}]" }
 
   private def writerParamList(delegates: Seq[FieldKind]): Seq[String] =
-    delegates.zipWithIndex.map { case (k, i) => s"delegateWriter$i: WriteObject[${scalaTypeName(k)}]" }
+    delegates.zipWithIndex.collect { case (k, i) if !isLazyDelegate(k) => s"delegateWriter$i: WriteObject[${scalaTypeName(k)}]" }
+
+  /** `json` comes along only when the class resolves lazy delegates itself */
+  private def readerClassParams(delegates: Seq[FieldKind]): String = {
+    val all = (if (hasLazyDelegates(delegates)) Seq("json: DslJson[_]") else Seq.empty) ++ readerParamList(delegates)
+    all.mkString(", ")
+  }
 
   private def isDelegate(kind: FieldKind): Boolean = kind match {
-    case _: FieldKind.Nested | _: FieldKind.Option | _: FieldKind.Collection | _: FieldKind.Map2 |
+    case _: FieldKind.Nested | _: FieldKind.LazyNested | _: FieldKind.Option | _: FieldKind.Collection | _: FieldKind.Map2 |
         _: FieldKind.ArrayOf | _: FieldKind.Delegate | _: FieldKind.TypeParam => true
     case _ => false
+  }
+
+  /**
+   * Delegates touching a recursive element resolve on first use — eagerly they would walk into
+   * the lookup still being configured. Containers count: `Option[Node]` resolves its element too.
+   */
+  private def isLazyDelegate(kind: FieldKind): Boolean = kind match {
+    case _: FieldKind.LazyNested => true
+    case FieldKind.Option(inner) => isLazyDelegate(inner)
+    case FieldKind.Collection(el, _) => isLazyDelegate(el)
+    case FieldKind.Map2(k, v) => isLazyDelegate(k) || isLazyDelegate(v)
+    case FieldKind.ArrayOf(el) => isLazyDelegate(el)
+    case _ => false
+  }
+
+  private def hasLazyDelegates(delegates: Seq[FieldKind]): Boolean = delegates.exists(isLazyDelegate)
+
+  /**
+   * A tuple's existential element resolves through an Object converter the runtime builds lazily,
+   * so the lookup succeeds even with none registered — gate here or the converter registers and
+   * fails at read time.
+   */
+  private def needsObjectGuard(kind: FieldKind): Boolean = kind match {
+    case n: FieldKind.Nested => n.scalaName.startsWith("scala.Tuple") && FieldKind.containsExistential(n)
+    case _ => false
+  }
+
+  /**
+   * Nulls the whole delegate when the guarded Object converter is missing, so the class stays
+   * gated by its `!= null` condition instead of registering a converter that would fail later.
+   */
+  private def delegateLookup(kind: FieldKind, expr: String, reading: Boolean): String = {
+    val find = if (reading) s"json.tryFindReader($expr)" else s"json.tryFindWriter($expr)"
+    if (!needsObjectGuard(kind)) find
+    else {
+      val probe = if (reading) "json.tryFindReader(classOf[Object]) != null" else "json.tryFindWriter(classOf[Object]) != null"
+      s"(if ($probe) $find else null)"
+    }
+  }
+
+  /**
+   * Lazy delegate members, named like the configure-time parameters so the read/write
+   * expressions do not care which kind they came from.
+   */
+  private def lazyDelegateDecls(delegates: Seq[FieldKind], indent: String): String = {
+    val sb = new StringBuilder
+    delegates.zipWithIndex.foreach { case (k, i) =>
+      if (isLazyDelegate(k)) {
+        val t = scalaTypeName(k)
+        val expr = javaTypeExpr(k)
+        sb.append(s"""$indent private lazy val delegateReader$i: ReadObject[$t] = { val r = json.tryFindReader($expr).asInstanceOf[ReadObject[$t]]; if (r == null) throw new ConfigurationException("Unable to find reader for delegate $expr") ; r }""").append("\n")
+        sb.append(s"""$indent private lazy val delegateWriter$i: WriteObject[$t] = { val r = json.tryFindWriter($expr).asInstanceOf[WriteObject[$t]]; if (r == null) throw new ConfigurationException("Unable to find writer for delegate $expr") ; r }""").append("\n")
+      }
+    }
+    sb.toString
   }
 
   private def emitMandatoryCheck(mandatoryFields: Seq[FieldShape], sb: StringBuilder): Unit = {
@@ -841,7 +971,7 @@ object ScalaCodeGenerator {
     sb.append(s"    if (${mandatoryFields.map(f => s"!__seen_${f.name}").mkString(" || ")}) {\n")
     sb.append("      val __names = new StringBuilder\n")
     sb.append("      var __missing = 0\n")
-    mandatoryFields.foreach(f => sb.append(s"""      if (!__seen_${f.name}) { __names.append("${f.name}, "); __missing += 1 }\n"""))
+    mandatoryFields.foreach(f => sb.append(s"""      if (!__seen_${f.name}) { __names.append(${strLit(f.name + ", ")}); __missing += 1 }\n"""))
     sb.append("      __names.setLength(__names.length - 2)\n")
     sb.append("      throw reader.newParseErrorAt((if (__missing == 1) \"Mandatory property\" else \"Mandatory properties\") + \" (\" + __names.toString + \") not found\", 1)\n")
     sb.append("    }\n")
@@ -856,6 +986,12 @@ object ScalaCodeGenerator {
         val targs = n.args.map(_ => "_").mkString(", ")
         s"Generics.makeParameterizedType(classOf[${n.scalaName}[$targs]], ${n.args.map(javaTypeExpr).mkString(", ")})"
       }
+    case l: FieldKind.LazyNested =>
+      if (l.args.isEmpty) s"classOf[${l.scalaName}]"
+      else {
+        val targs = l.args.map(_ => "_").mkString(", ")
+        s"Generics.makeParameterizedType(classOf[${l.scalaName}[$targs]], ${l.args.map(javaTypeExpr).mkString(", ")})"
+      }
     case o: FieldKind.Option => s"Generics.makeParameterizedType(classOf[Option[_]], ${javaTypeExpr(o.inner)})"
     case c: FieldKind.Collection => s"Generics.makeParameterizedType(classOf[${c.fqName}[_]], ${javaTypeExpr(c.element)})"
     case m: FieldKind.Map2 => s"Generics.makeParameterizedType(classOf[scala.collection.immutable.Map[_,_]], ${javaTypeExpr(m.key)}, ${javaTypeExpr(m.value)})"
@@ -864,6 +1000,9 @@ object ScalaCodeGenerator {
         s"Generics.makeArrayType(${javaTypeExpr(a.element)})"
       else s"classOf[${scalaTypeName(a)}]"
     case d: FieldKind.Delegate => s"classOf[${d.scalaType}]"
+    // a @JsonConverter target inside a wrapper (Option/Collection/…): the wrapper resolves
+    // through the runtime analyzer, so the target needs one there — or a registered converter
+    case c: FieldKind.Custom => s"classOf[${c.declaredType}]"
     case _ => sys.error(s"not a delegate type: $kind")
   }
 
@@ -875,6 +1014,11 @@ object ScalaCodeGenerator {
       else if (n.args.exists(FieldKind.containsTypeParam))
         s"${n.scalaName}[${n.args.map(a => if (FieldKind.containsTypeParam(a)) "_" else scalaTypeName(a)).mkString(", ")}]"
       else s"${n.scalaName}[${n.args.map(scalaTypeName).mkString(", ")}]"
+    case l: FieldKind.LazyNested =>
+      if (l.args.isEmpty) l.scalaName
+      else if (l.args.exists(FieldKind.containsTypeParam))
+        s"${l.scalaName}[${l.args.map(a => if (FieldKind.containsTypeParam(a)) "_" else scalaTypeName(a)).mkString(", ")}]"
+      else s"${l.scalaName}[${l.args.map(scalaTypeName).mkString(", ")}]"
     case o: FieldKind.Option =>
       if (FieldKind.containsTypeParam(o.inner)) "Option[_]"
       else s"Option[${scalaTypeName(o.inner)}]"
@@ -920,6 +1064,7 @@ object ScalaCodeGenerator {
       case a: FieldKind.ArrayOf => s"var ${ident(f.name)}: ${scalaTypeName(a)} = ${nullDefaultLiteral(f).getOrElse("null")}"
       case d: FieldKind.Delegate => s"var ${ident(f.name)}: ${d.scalaType} = null"
       case n: FieldKind.Nested => s"var ${ident(f.name)}: ${scalaTypeName(n)} = null"
+      case l: FieldKind.LazyNested => s"var ${ident(f.name)}: ${scalaTypeName(l)} = null"
       case o: FieldKind.Option => s"var ${ident(f.name)}: ${scalaTypeName(o)} = None"
       case c: FieldKind.Collection => s"var ${ident(f.name)}: ${scalaTypeName(c)} = ${nullDefaultLiteral(f).getOrElse("null")}"
       case m: FieldKind.Map2 => s"var ${ident(f.name)}: ${scalaTypeName(m)} = ${nullDefaultLiteral(f).getOrElse("null")}"
@@ -941,6 +1086,7 @@ object ScalaCodeGenerator {
     }
 
   private def emptyLiteral(fqName: String): String = fqName match {
+    case "scala.collection.Iterator" => "Nil.iterator"
     case "scala.collection.immutable.Vector" => "Vector.empty"
     case "scala.collection.immutable.Set" => "Set.empty"
     case "scala.collection.mutable.ArrayBuffer" => "scala.collection.mutable.ArrayBuffer.empty"
@@ -973,7 +1119,7 @@ object ScalaCodeGenerator {
 
   private def nullCheck(f: FieldShape): String =
     if (isStrict(f))
-      s"""if (reader.wasNull()) throw reader.newParseErrorWith("Null value found for non-null attribute", "${f.name}"); """
+      s"""if (reader.wasNull()) throw reader.newParseErrorWith("Null value found for non-null attribute", ${strLit(f.name)}); """
     else ""
 
   private def readExpr(f: FieldShape, idx: Map[String, Int], bindMode: Boolean = false, target: String = ""): String = f.kind match {
@@ -1032,11 +1178,14 @@ object ScalaCodeGenerator {
       case None => expr
     }
 
-  /** Kinds whose delegate rejects JSON null under the Scala registration (collection/map
-   *  decoders, ScalaArrayAnalyzer); Nested/Delegate (ObjectFormatDescription) and
-   *  Option (OptionAnalyzer) delegates accept it. */
+  /**
+   * Delegates that reject JSON null. A generated reader starts with `if (reader.last() != '{')
+   * throw`, while the runtime descriptions return null on `wasNull` — so the generated ones and
+   * the collection decoders need a guard, the rest do not.
+   */
   private def delegateRejectsNull(kind: FieldKind): Boolean = kind match {
     case _: FieldKind.Collection | _: FieldKind.Map2 | _: FieldKind.ArrayOf => true
+    case _: FieldKind.Nested | _: FieldKind.LazyNested => true
     case _ => false
   }
 

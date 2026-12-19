@@ -28,11 +28,51 @@ import com.dslplatform.json.CompiledJson
 case class Person(name: String, age: Int)
 ```
 
-Unknown-type policy (optional) — `ALLOW` generates the converter without the
-unsupported fields (Java's `UnknownTypes.ALLOW`), `ERROR` fails generation, empty or
-`WARNING` (default) warns and falls back to runtime reflection:
+Unknown-type policy (optional) — typed, and `UnknownTypes` comes with the plugin's
+`autoImport` (no import needed): `Warning` (default) warns and falls back to runtime
+reflection, `Allow` generates the converter without the unsupported fields (Java's
+`UnknownTypes.ALLOW`), `Error` fails generation:
 ```scala
-dslJsonUnknownTypes := "ALLOW"
+dslJsonUnknownTypes := UnknownTypes.Allow
+```
+
+Annotation scanning (optional) — which external annotation families the generator reads.
+All three default to `false`, matching the runtime: dsl-json-scala's analyzers read no external
+annotations (creator discovery there needs `Settings.creatorMarker`, empty by default), so by
+default the generator ignores those annotations too and a class annotated only with such a
+creator is not discovered — runtime reflection takes over. Switch a family on to have the
+converter honor it: wire names, ignores, required/index, creators and `@JacksonInject`. These
+are the Scala counterpart of the Java processor's `dsljson.jackson` / `dsljson.jsonb` options
+(gson has no Java option):
+```scala
+dslJsonJackson := true  // @JsonProperty, @JsonIgnore, @JsonCreator, @JacksonInject
+dslJsonJsonb := true    // @JsonbProperty, @JsonbTransient, @JsonbCreator
+dslJsonGson := true     // @SerializedName
+```
+
+Annotation usage (optional) — how types referenced by an annotated model are handled
+(Java's `dsljson.annotation`). `Implicit` is the default, like the Java processor's: a
+referenced type without an annotation of its own gets a converter too, so pre-existing classes
+are covered at compile time. The strict modes fail generation instead:
+```scala
+dslJsonAnnotationUsage := AnnotationUsage.Explicit         // a referenced type must be annotated
+dslJsonAnnotationUsage := AnnotationUsage.NonJavaOrScala   // Implicit, but a java.*/scala.* type
+                                                           // without a converter fails
+```
+`Implicit` costs generated sources, and two `Configuration`s registering the same type race in
+`ServiceLoader` order (last write wins) — a hand-written `Configuration` and a generated one for
+the same class have no defined order.
+
+Service registration (optional) — generated converters are found through dsl-json's naming
+convention (`<package>._<Class>_DslJsonConverter`), applied on first lookup; that needs no build
+wiring beyond the source directory above. `dslJsonServices := true` additionally writes
+`META-INF/services/com.dslplatform.json.Configuration` listing them, which registers them eagerly
+at `includeServiceLoader()` time (the Scala counterpart of the Java processor's
+`dsljson.configuration`). A service file is a resource, so the build puts its directory on the
+resource path:
+```scala
+dslJsonServices := true
+Compile / unmanagedResourceDirectories += dslJsonServiceDirectory.value
 ```
 
 Generate and compile:
@@ -83,7 +123,12 @@ The generator does not enumerate supported types — property types fall into th
 
 Per-property converters via `@JsonAttribute(converter = ...)` (see above).
 
-`Char`, tuples, enums, `Either`, types without a registered converter, ... make
+Tuples are served: `scala.TupleN` is a case class, so a tuple field is a nested delegate whose
+type expression resolves to dsl-json-scala's `ScalaTupleAnalyzer` — the same ARRAY (positional)
+converter runtime analysis builds, byte for byte. An existential element (`(Any, Int)`,
+`Tuple2[_, Int]`) becomes an Object element delegate, like `List[_]`.
+
+`Char`, enums, `Either`, types without a registered converter, ... make
 the generator skip the class with a warning; runtime reflection handles it as
 before. `Array[String]` and other reference-type arrays are served —
 dsl-json-scala's `ConfigureScala` registers the library's `ArrayAnalyzer` for
@@ -145,7 +190,14 @@ coercion — a missing property follows the declared constructor default or fail
 default. Types without a natural default (nested classes) keep rejecting null, and
 `Option` is exempt. Detecting `nullable = true` annotations at runtime is deferred.
 
-`hashMatch` has no effect — generated readers always match property names exactly.
+`hashMatch` — dispatch is always by the FNV-1a-32 hash of the wire name (`reader.fillName()`,
+one `case` label per hash), the way the Java processor does; the hash decides on its own while
+it is unambiguous (a single name behind it, a single property to bind). Exact-name verification
+(`reader.wasLastName`) is injected when the hash is ambiguous — alternative names, or two
+properties whose names collide — and always when `hashMatch = false` is set on the property
+(Java's `fullMatch`, its negation), so a different name that happens to hash the same is treated
+as an unknown property instead of binding to it. A mismatch follows the class `onUnknown`
+behavior: skipped, or a parse error under `FAIL`.
 
 The same options are honored on plain (non-case) classes with public no-arg constructors
 and complete getter/setter pairs, where annotations are read from the backing fields.

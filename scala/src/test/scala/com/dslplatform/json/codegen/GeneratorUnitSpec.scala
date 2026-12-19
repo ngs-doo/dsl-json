@@ -2,6 +2,7 @@ package com.dslplatform.json.codegen
 
 import java.io.File
 
+import com.dslplatform.json.DslJson
 import org.specs2.mutable.Specification
 
 import scala.reflect.runtime.universe.runtimeMirror
@@ -16,6 +17,9 @@ class GeneratorUnitSpec extends Specification {
 
   private def shapeOf(cls: Class[_]) = ModelShape.extract(mirror, cls)
 
+  /** Models carrying external annotations — every family defaults OFF, so these opt in */
+  private def shapeOfScanning(cls: Class[_]) = ModelShape.extract(mirror, cls, scan = ScanOptions.All)
+
   "ClassFileScanner" >> {
     "finds all annotated classes in class files" >> {
       val found = ClassFileScanner.scan(Seq(testClassesDir))
@@ -26,6 +30,13 @@ class GeneratorUnitSpec extends Specification {
       found must contain("com.dslplatform.json.codegen.models.TAttr")
       found must contain("com.dslplatform.json.codegen.models.TPlain")
       found must contain("com.dslplatform.json.codegen.models.TShape")
+      // creator discovery is off by default: the companion of a creator-only class is not found
+      found must not contain "com.dslplatform.json.codegen.models.TCreatorOnlyModel$"
+      // opting Jackson in finds it again — @CompiledJson-annotated classes are unaffected either way
+      ClassFileScanner.scan(Seq(testClassesDir), ScanOptions(jackson = true)) must contain("com.dslplatform.json.codegen.models.TCreatorOnlyModel$")
+      ClassFileScanner.scan(Seq(testClassesDir), ScanOptions(jackson = true)) must contain("com.dslplatform.json.codegen.models.TAll")
+      // JSON-B on its own does not: this creator is Jackson's
+      ClassFileScanner.scan(Seq(testClassesDir), ScanOptions(jsonb = true)) must not contain "com.dslplatform.json.codegen.models.TCreatorOnlyModel$"
     }
   }
 
@@ -41,8 +52,11 @@ class GeneratorUnitSpec extends Specification {
       val shape = ModelShape.extract(mirror, classOf[models.TDrawing], None, Set(classOf[models.TShape]))
         .getOrElse(sys.error("expected a shape"))
       shape.fields.find(_.name == "shape").get.kind must_=== FieldKind.Delegate("com.dslplatform.json.codegen.models.TShape")
-      // without the mixin set the trait stays unsupported and the class is skipped entirely
-      ModelShape.extract(mirror, classOf[models.TDrawing], None) must beNone
+      // without the mixin set the trait stays abstract — the field is kept as a
+      // runtime-resolved delegate preserving the trait type (Java never drops unknown
+      // types from the wire contract)
+      val noMixin = ModelShape.extract(mirror, classOf[models.TDrawing], None).getOrElse(sys.error("expected a shape"))
+      noMixin.fields.find(_.name == "shape").get.kind must_=== FieldKind.LazyNested("com.dslplatform.json.codegen.models.TShape")
     }
 
     "matches mixin implementations transitively" >> {
@@ -121,11 +135,14 @@ class GeneratorUnitSpec extends Specification {
         FieldKind.ArrayOf(exDelegate))
     }
 
-    "keeps bounded wildcards unsupported" >> {
+    "keeps bounded wildcards through their bound as delegates" >> {
       // List[_ <: Number] surfaces as List[Number] — indistinguishable from an explicit
-      // bound, so the model stays gated. The Java processor maps bounded wildcards to
-      // their bound and errors gracefully instead; the divergence is documented.
-      shapeOf(classOf[models.TWilderBounded]) must beNone
+      // bound; the Java processor maps bounded wildcards to their bound and errors
+      // gracefully instead — the divergence is documented. The abstract bound is kept as
+      // a runtime-resolved delegate preserving the declared type.
+      val shape = shapeOf(classOf[models.TWilderBounded]).getOrElse(sys.error("expected a shape"))
+      shape.fields.map(_.kind) must_=== Seq(
+        FieldKind.Collection(FieldKind.LazyNested("java.lang.Number"), "scala.collection.immutable.List"))
     }
 
     "reads @JsonAttribute names and alternative names" >> {
@@ -156,16 +173,165 @@ class GeneratorUnitSpec extends Specification {
         "x" -> in("scala.Int")).sortBy(_._1)
     }
 
-    "skips classes with unsupported fields" >> {
-      shapeOf(classOf[models.TUnsupported]) must beNone
+    "generates classes with unsupported fields under the default mode, keeping them as delegates" >> {
+      // Either is abstract — the field is kept as a runtime-resolved delegate preserving
+      // the declared type instead of being dropped from the wire contract
+      val shape = shapeOf(classOf[models.TUnsupported]).getOrElse(sys.error("expected a shape"))
+      shape.fields.map(f => (f.name, f.kind)) must_=== Seq(
+        "x" -> FieldKind.LazyNested("scala.util.Either[Int, java.lang.String]"))
+    }
+
+    "retains a probe-unresolvable simple field type as a lazy runtime delegate" >> {
+      val bare = new DslJson[Any](new DslJson.Settings[Any]())
+      val shape = ModelShape.extract(mirror, classOf[models.THolderUnknown], Some(bare)).getOrElse(sys.error("expected a shape"))
+      shape.fields.head.kind must_=== FieldKind.LazyNested("com.dslplatform.json.codegen.models.TUnknownTarget")
+      val src = ScalaCodeGenerator.build(shape, "_THolderUnknown_DslJsonConverter")
+      src must contain("classOf[com.dslplatform.json.codegen.models.TUnknownTarget]")
+      src must contain("lazy val delegateReader")
+    }
+
+    "skips factory classes whose factory parameter has no property and no default" >> {
+      val buf = new java.io.ByteArrayOutputStream
+      val shape = Console.withErr(new java.io.PrintStream(buf)) {
+        shapeOfScanning(classOf[models.TFactoryGap])
+      }
+      shape must beNone
+      new String(buf.toByteArray, "UTF-8") must contain("no matching property and no default")
+    }
+
+    "keeps abstract-typed fields as runtime-resolved delegates" >> {
+      val shape = shapeOf(classOf[models.THoldsAbstract]).getOrElse(sys.error("expected a shape"))
+      shape.fields.head.kind must_=== FieldKind.LazyNested("com.dslplatform.json.codegen.models.TAbstractValue")
+      val src = ScalaCodeGenerator.build(shape, "_THoldsAbstract_DslJsonConverter")
+      src must contain("classOf[com.dslplatform.json.codegen.models.TAbstractValue]")
+      src must contain("lazy val delegateReader")
+      // ERROR keeps the hard failure (Java's UnknownTypes.ERROR)
+      ModelShape.extract(mirror, classOf[models.THoldsAbstract], None, Set.empty, "ERROR") must throwAn[CodegenErrorException]
+    }
+
+    "keeps parameterized unknown fields with their full type" >> {
+      val shape = shapeOf(classOf[models.THoldsEither]).getOrElse(sys.error("expected a shape"))
+      shape.fields.head.kind must_=== FieldKind.LazyNested("scala.util.Either[Int, java.lang.String]")
+      val src = ScalaCodeGenerator.build(shape, "_THoldsEither_DslJsonConverter")
+      src must contain("classOf[scala.util.Either[Int, java.lang.String]]")
+      src must contain("ReadObject[scala.util.Either[Int, java.lang.String]]")
     }
 
     "recognizes Jackson annotations with @JsonAttribute precedence" >> {
-      val shape = shapeOf(classOf[models.TJackson]).getOrElse(sys.error("expected a shape"))
+      val shape = shapeOfScanning(classOf[models.TJackson]).getOrElse(sys.error("expected a shape"))
       shape.fields.map(f => (f.jsonName, f.mandatory)) must_=== Seq("renamed" -> false, "c" -> true, "attr" -> false)
       // on plain-class vars the annotations land on the backing field/getter
-      val plain = shapeOf(classOf[models.TJacksonPlain]).getOrElse(sys.error("expected a shape"))
+      val plain = shapeOfScanning(classOf[models.TJacksonPlain]).getOrElse(sys.error("expected a shape"))
       plain.fields.map(_.jsonName) must_=== Seq("viaJackson")
+    }
+
+    "ignores external annotations by default — runtime parity" >> {
+      // no wire-name override, no ignore, no required: the family is off unless opted in, and
+      // the @JsonAttribute name (not an external family) still applies
+      val off = shapeOf(classOf[models.TJackson]).getOrElse(sys.error("expected a shape"))
+      off.fields.map(f => (f.jsonName, f.mandatory)) must_=== Seq("a" -> false, "b" -> false, "c" -> false, "attr" -> false)
+      // on plain classes the Jackson-derived name and the ignore are gone too
+      val plainOff = shapeOf(classOf[models.TJacksonPlain]).getOrElse(sys.error("expected a shape"))
+      plainOff.fields.map(_.name) must contain("skip")
+      plainOff.fields.map(_.jsonName) must not contain "viaJackson"
+      // opting in restores them
+      shapeOfScanning(classOf[models.TJackson]).map(_.fields.map(_.jsonName)) must beSome(Seq("renamed", "c", "attr"))
+    }
+
+    "emits declared names for an unscanned family" >> {
+      // with Jackson off the converter uses the Scala names and keeps the @JsonIgnore-annotated
+      // property; @JsonAttribute (not an external family) still names its property
+      val src = ScalaCodeGenerator.build(shapeOf(classOf[models.TJackson]).getOrElse(sys.error("expected a shape")), "_TJackson_DslJsonConverter")
+      src must contain("""writer.writeAscii("\"a\":")""")
+      src must not contain "renamed"
+      src must contain("""writer.writeAscii("\"b\":")""")
+      src must contain("""writer.writeAscii("\"attr\":")""")
+      // the same model with the family scanned keeps the Jackson wire names
+      val scanned = ScalaCodeGenerator.build(shapeOfScanning(classOf[models.TJackson]).getOrElse(sys.error("expected a shape")), "_TJackson_DslJsonConverter")
+      scanned must contain("""writer.writeAscii("\"renamed\":")""")
+      scanned must not contain """writer.writeAscii("\"b\":")"""
+    }
+
+    "classifies a recursive reference as a lazy delegate instead of skipping" >> {
+      // Option(LazyNested(self)) — the nested shape is not extracted, so extraction cannot recurse
+      val node = shapeOf(classOf[models.TRecursiveNode]).getOrElse(sys.error("expected a shape"))
+      node.fields.find(_.name == "next").map(_.kind) must beSome(
+        FieldKind.Option(FieldKind.LazyNested("com.dslplatform.json.codegen.models.TRecursiveNode")))
+      // the lazy edge is the back-reference, one level down: A resolves B eagerly, and B's
+      // configure needs nothing from A up front
+      val a = shapeOf(classOf[models.TMutualA]).getOrElse(sys.error("expected a shape"))
+      val bShape = a.fields.find(_.name == "b").get.kind.asInstanceOf[FieldKind.Option].inner
+        .asInstanceOf[FieldKind.Nested].shape
+      bShape.fields.find(_.name == "a").map(_.kind) must beSome(
+        FieldKind.Option(FieldKind.LazyNested("com.dslplatform.json.codegen.models.TMutualA")))
+      // a plain-class back-reference: the probe cannot resolve a class still being generated
+      val plain = shapeOf(classOf[models.TPlainRecursive]).getOrElse(sys.error("expected a shape"))
+      plain.fields.find(_.name == "next").map(_.kind) must beSome(
+        FieldKind.LazyNested("com.dslplatform.json.codegen.models.TPlainRecursive"))
+      // a non-recursive nested class stays an eagerly extracted Nested delegate
+      val all = shapeOf(classOf[models.TAll]).getOrElse(sys.error("expected a shape"))
+      all.fields.find(_.name == "n").get.kind.asInstanceOf[FieldKind.Nested].scalaName must_=== "com.dslplatform.json.codegen.models.TInner"
+    }
+
+    "emits lazy delegate resolution for a recursive reference" >> {
+      val src = ScalaCodeGenerator.build(shapeOf(classOf[models.TRecursiveNode]).getOrElse(sys.error("expected a shape")), "_TRecursiveNode_DslJsonConverter")
+      // the reader resolves the recursive delegate on first use
+      src must contain("class TRecursiveNodeReader(json: DslJson[_])")
+      src must contain("private lazy val delegateReader0: ReadObject[Option[com.dslplatform.json.codegen.models.TRecursiveNode]]")
+      src must contain("private lazy val delegateWriter0: WriteObject[Option[com.dslplatform.json.codegen.models.TRecursiveNode]]")
+      // an unresolvable delegate fails loudly instead of NPE-ing mid-parse
+      src must contain("ConfigurationException")
+      // no gate, no constructor argument
+      val configure = src.substring(src.indexOf("override def configure"), src.indexOf("class TRecursiveNodeReader"))
+      configure must contain("new TRecursiveNodeReader(json)")
+      configure must not contain "tryFindReader"
+      // the read/write expressions still reference the delegate by index
+      src must contain("next = delegateReader0.read(reader)")
+      src must contain("delegateWriter0.write(writer, instance.next)")
+    }
+
+    "fails generation for implicitly referenced types under EXPLICIT" >> {
+      // a referenced type must carry the annotation itself
+      ModelShape.extract(mirror, classOf[models.TRefHolder], usage = AnnotationUsage.Explicit) must throwA[CodegenErrorException]
+      // an annotated graph is unaffected, and the default mode extracts the same holder
+      ModelShape.extract(mirror, classOf[models.TAll], usage = AnnotationUsage.Explicit) must beSome
+      ModelShape.extract(mirror, classOf[models.TRefHolder]) must beSome
+    }
+
+    "collects referenced shapes through containers" >> {
+      // nested delegates reached directly and through containers, deduplicated
+      val holder = shapeOf(classOf[models.TRefHolder]).getOrElse(sys.error("expected a shape"))
+      ModelShape.referencedShapes(Seq(holder)).map(_.binaryName) must contain("com.dslplatform.json.codegen.models.TReferencedPlain")
+      val all = shapeOf(classOf[models.TAll]).getOrElse(sys.error("expected a shape"))
+      ModelShape.referencedShapes(Seq(all)).map(_.binaryName) must contain("com.dslplatform.json.codegen.models.TInner")
+      // the roots themselves are included — the caller drops the ones it emits anyway
+      ModelShape.referencedShapes(Seq(all)).map(_.binaryName) must contain("com.dslplatform.json.codegen.models.TAll")
+      // a recursive field contributes nothing — only the root, which the caller emits anyway
+      val node = shapeOf(classOf[models.TRecursiveNode]).getOrElse(sys.error("expected a shape"))
+      ModelShape.referencedShapes(Seq(node)).map(_.binaryName) must_=== Seq("com.dslplatform.json.codegen.models.TRecursiveNode")
+    }
+
+    "omits the package clause for a default-package model" >> {
+      // a bare `package` clause would not compile
+      val shape = CaseClassShape(
+        binaryName = "TRootModel",
+        scalaName = "TRootModel",
+        packageName = "",
+        fields = Seq(FieldShape("x", "x", Nil, in("scala.Int"))),
+        isCase = true)
+      val src = ScalaCodeGenerator.build(shape, "_TRootModel_DslJsonConverter")
+      src must not contain "package "
+      src must startWith("import com.dslplatform.json.")
+    }
+
+    "a @JsonConverter target inside a wrapper gets the target type in the delegate lookup" >> {
+      // Option[Custom] resolves through the runtime analyzer, so generation emits only the
+      // target's type expression — this used to die with "not a delegate type: Custom(...)"
+      val registry = ModelShape.buildConverterRegistry(mirror, Seq(classOf[models.JsonbTargetConv]), getClass.getClassLoader)
+      val shape = ModelShape.extract(mirror, classOf[models.TAssocWrapped], converterRegistry = registry)
+        .getOrElse(sys.error("expected a shape"))
+      val src = ScalaCodeGenerator.build(shape, "_TAssocWrapped_DslJsonConverter")
+      src must contain("classOf[com.dslplatform.json.codegen.models.JsonbTarget]")
     }
 
     "records the converter's JSON_DEFAULT as the field default" >> {
@@ -180,11 +346,13 @@ class GeneratorUnitSpec extends Specification {
     }
 
     "applies the unknown-types mode to unsupported fields" >> {
-      // default (WARNING): the class is skipped — runtime reflection handles it
-      shapeOf(classOf[models.TPartialUnknown]) must beNone
-      // ALLOW: the converter generates without the unknown field (Java's UnknownTypes.ALLOW)
+      // default (WARNING): parameterized unknown fields (Either is abstract) generate as
+      // runtime-resolved delegates preserving the type, with a warning
+      ModelShape.extract(mirror, classOf[models.TPartialUnknown], None, Set.empty, "WARNING")
+        .map(_.fields.map(_.name)) must beSome(Seq("good", "bad"))
+      // ALLOW: the same generation, silent (Java's UnknownTypes.ALLOW)
       ModelShape.extract(mirror, classOf[models.TPartialUnknown], None, Set.empty, "ALLOW")
-        .map(_.fields.map(_.name)) must beSome(Seq("good"))
+        .map(_.fields.map(_.name)) must beSome(Seq("good", "bad"))
       // ERROR: hard failure
       ModelShape.extract(mirror, classOf[models.TPartialUnknown], None, Set.empty, "ERROR") must throwAn[CodegenErrorException]
     }
@@ -200,7 +368,7 @@ class GeneratorUnitSpec extends Specification {
     "detects an annotated build method as builder (Java Case A)" >> {
       // no factory method — the @JsonCreator build() inside the companion-nested
       // Builder is the discovery signal; construction emits `new Builder()...build()`
-      val shape = shapeOf(classOf[models.TBuilderAnnotatedBuild]).getOrElse(sys.error("expected a shape"))
+      val shape = shapeOfScanning(classOf[models.TBuilderAnnotatedBuild]).getOrElse(sys.error("expected a shape"))
       shape.builder.map(b => (b.factory, b.build)) must beSome((None, "build"))
       shape.builder.map(_.builderFq) must beSome("com.dslplatform.json.codegen.models.TBuilderAnnotatedBuild.Builder")
       shape.fields.map(_.name) must_=== Seq("x", "s")
@@ -210,7 +378,7 @@ class GeneratorUnitSpec extends Specification {
       // the revenj aggregate pattern: trait-internal pseudo-getters marked @JsonIgnore
       // are not JSON properties — they must not require a fluent builder method
       // (TBuilderMissingMethod stays rejected: its unannotated getter has none)
-      val shape = shapeOf(classOf[models.TBuilderIgnored]).getOrElse(sys.error("expected a shape"))
+      val shape = shapeOfScanning(classOf[models.TBuilderIgnored]).getOrElse(sys.error("expected a shape"))
       shape.builder.map(b => (b.factory, b.build)) must beSome((Some("builder"), "build"))
       shape.fields.map(_.name) must_=== Seq("a")
     }
@@ -220,16 +388,16 @@ class GeneratorUnitSpec extends Specification {
       // available" — an explicit @JsonCreator IS the JSON contract; the incidental
       // builder() companion method must not hijack the class or its ctor rules
       // (the private bare-param primary ctor is exempted the same way)
-      val shape = shapeOf(classOf[models.TBuilderCreatorCtor]).getOrElse(sys.error("expected a shape"))
+      val shape = shapeOfScanning(classOf[models.TBuilderCreatorCtor]).getOrElse(sys.error("expected a shape"))
       shape.builder must beNone
       shape.creatorArgs must_=== Seq("a", "b")
     }
 
     "matches @JsonCreator constructor parameters to properties by name" >> {
-      val shape = shapeOf(classOf[models.TCtorCreator]).getOrElse(sys.error("expected a shape"))
+      val shape = shapeOfScanning(classOf[models.TCtorCreator]).getOrElse(sys.error("expected a shape"))
       shape.creatorArgs must_=== Seq("a", "b")
       // wire name from the constructor PARAMETER annotation
-      val wire = shapeOf(classOf[models.TCtorWireName]).getOrElse(sys.error("expected a shape"))
+      val wire = shapeOfScanning(classOf[models.TCtorWireName]).getOrElse(sys.error("expected a shape"))
       wire.fields.map(f => (f.name, f.jsonName)) must_=== Seq(("y", "x"))
     }
 
@@ -279,7 +447,8 @@ class GeneratorUnitSpec extends Specification {
       global.reporter.hasErrors must beFalse
       val out = new java.io.ByteArrayOutputStream
       val threw = Console.withOut(new java.io.PrintStream(out)) {
-        try { Main.main(Array(genDir.getAbsolutePath, outDir.getAbsolutePath)); false }
+        // the error model's creator constructor is Jackson's — the family must be on for it
+        try { Main.main(Array(genDir.getAbsolutePath, outDir.getAbsolutePath, "--jackson=true")); false }
         catch { case _: RuntimeException => true }
       }
       threw must beTrue
@@ -291,13 +460,25 @@ class GeneratorUnitSpec extends Specification {
     }
 
     "detects @JsonCreator companion factories" >> {
-      val shape = shapeOf(classOf[models.TFactoryModel]).getOrElse(sys.error("expected a shape"))
+      val shape = shapeOfScanning(classOf[models.TFactoryModel]).getOrElse(sys.error("expected a shape"))
       shape.factory.map(_.methodName) must beSome("fromParts")
       shape.factory.map(_.params.map(p => (p.name, p.wireName))) must beSome(Seq(("a", None), ("b", Some("bName"))))
       // creator-only class: extracted without @CompiledJson, factory attached, ctor-bound val
-      val creatorOnly = shapeOf(classOf[models.TCreatorOnlyModel]).getOrElse(sys.error("expected a shape"))
+      val creatorOnly = shapeOfScanning(classOf[models.TCreatorOnlyModel]).getOrElse(sys.error("expected a shape"))
       creatorOnly.factory.map(_.methodName) must beSome("create")
       creatorOnly.ctorArgs must_=== Seq("v")
+    }
+
+    "does not look for a creator by default — runtime parity" >> {
+      // the runtime finds creators only through Settings.creatorMarker markers
+      ModelShape.findFactory(mirror, classOf[models.TCreatorOnlyModel]) must beNone
+      ModelShape.findFactory(mirror, classOf[models.TCreatorOnlyModel], ScanOptions(jackson = true)).map(_.methodName) must beSome("create")
+      // the default shape keeps the Scala names — the factory's Jackson wire names go with it
+      val plain = shapeOf(classOf[models.TFactoryModel]).getOrElse(sys.error("expected a shape"))
+      plain.factory must beNone
+      plain.fields.map(_.jsonName) must_=== Seq("a", "b")
+      val scanning = shapeOfScanning(classOf[models.TFactoryModel]).getOrElse(sys.error("expected a shape"))
+      scanning.factory.map(_.methodName) must beSome("fromParts")
     }
 
     "skips inner classes nested inside a class or trait" >> {
@@ -310,7 +491,7 @@ class GeneratorUnitSpec extends Specification {
       new String(buf.toByteArray, "UTF-8") must contain("inner class")
     }
 
-    "warns on stderr when skipping" >> {
+    "warns on stderr when omitting unsupported fields" >> {
       val buf = new java.io.ByteArrayOutputStream
       Console.withErr(new java.io.PrintStream(buf)) {
         shapeOf(classOf[models.TUnsupported])
@@ -406,6 +587,30 @@ class GeneratorUnitSpec extends Specification {
       src must contain(s"case $h =>")
       src must contain(s"""case $h => { if(reader.wasLastName("n3307663"))""")
       src must contain("""else if(reader.wasLastName("n519524"))""")
+    }
+
+    "dispatches on the hash alone while the name is unambiguous" >> {
+      val shape = shapeOf(classOf[models.TFullMatchOn]).get
+      shape.fields.head.fullMatch must_===(false)
+      val src = ScalaCodeGenerator.build(shape, "_TFullMatchOn_DslJsonConverter")
+      src must contain(s"""case ${fnv32("n3307663")} => {""")
+      src must not contain """reader.wasLastName("n3307663")"""
+    }
+
+    "verifies the wire name after the hash when fullMatch is set" >> {
+      val shape = shapeOf(classOf[models.TFullMatchOff]).get
+      shape.fields.head.fullMatch must_===(true)
+      val src = ScalaCodeGenerator.build(shape, "_TFullMatchOff_DslJsonConverter")
+      src must contain(s"""case ${fnv32("n3307663")} => { if (reader.wasLastName("n3307663"))""")
+      // the mismatch falls into the unknown-property handling (skipped here)
+      src must contain("""else { reader.getNextToken(); reader.skip() }""")
+    }
+
+    "rejects the mismatching name on a FAIL class with fullMatch" >> {
+      val shape = shapeOf(classOf[models.TFullMatchOffFail]).get
+      val src = ScalaCodeGenerator.build(shape, "_TFullMatchOffFail_DslJsonConverter")
+      src must contain(s"""case ${fnv32("n3307663")} => { if (reader.wasLastName("n3307663"))""")
+      src must contain("""else { val __unknown = reader.getLastName; throw reader.newParseErrorWith("Unknown property detected"""")
     }
 
     "emits setter-based reads for plain classes" >> {

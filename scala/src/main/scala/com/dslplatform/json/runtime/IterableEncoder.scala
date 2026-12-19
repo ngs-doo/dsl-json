@@ -1,12 +1,12 @@
 package com.dslplatform.json
 package runtime
 
-import scala.collection.Iterable
+import scala.collection.IterableOnce
 
 final class IterableEncoder[E](
   json: DslJson[_],
   encoder: Option[JsonWriter.WriteObject[E]]
-) extends JsonWriter.WriteObject[Iterable[E]] with ExplicitDescription {
+) extends JsonWriter.WriteObject[IterableOnce[E]] with ExplicitDescription {
 
   require(manifest ne null, "manifest can't be null")
   require(encoder ne null, "encoder can't be null")
@@ -14,9 +14,11 @@ final class IterableEncoder[E](
   private var lastCachedClass: Option[Class[_]] = None
   private var lastCachedWriter: Option[JsonWriter.WriteObject[E]] = None
 
-  override def write(writer: JsonWriter, value: Iterable[E]): Unit = {
-    if (value eq null) writer.writeNull()
-    else if (value.isEmpty) writer.writeAscii(IterableEncoder.EMPTY)
+  // IterableOnce covers Iterator too — it is not an Iterable, and a single-use iterator makes
+  // the emptiness check go through the iterator
+  override def write(writer: JsonWriter, value: IterableOnce[E]): Unit = {
+    if (value.asInstanceOf[AnyRef] eq null) writer.writeNull()
+    else if (!value.iterator.hasNext) writer.writeAscii(IterableEncoder.EMPTY)
     else if (encoder.isDefined) {
       writer.writeByte(JsonWriter.ARRAY_START)
       val enc = encoder.get
