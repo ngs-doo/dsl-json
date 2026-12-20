@@ -27,8 +27,9 @@ class GeneratorE2ESpec extends Specification {
    */
   private val scanAll = Array("--jackson=true", "--jsonb=true", "--gson=true")
 
-  /** Set by the generation harness — the generated sources and the `--services` output of that run */
+  /** Set by the generation harness — the generated sources, their classes and the `--services` output of that run */
   private var generatedSources: File = _
+  private var generatedClasses: File = _
   private var serviceFile: File = _
 
   /** A generated converter source from the harness run, by file name. */
@@ -44,6 +45,7 @@ class GeneratorE2ESpec extends Specification {
     genDir.mkdirs()
     genClasses.mkdirs()
     generatedSources = genDir
+    generatedClasses = genClasses
     serviceFile = new File(tmp, "services")
 
     Main.main(Array(genDir.getAbsolutePath, testClassesDir.getAbsolutePath, "--services=" + serviceFile.getAbsolutePath) ++ scanAll)
@@ -51,6 +53,15 @@ class GeneratorE2ESpec extends Specification {
     val sources = listScala(genDir)
     sources must not be empty
     compile(sources, sys.props("java.class.path") + File.pathSeparator + testClassesDir.getAbsolutePath, genClasses)
+
+    // a missing class file is not a compile error — the probe just fails and the model silently
+    // degrades to runtime reflection, which the assertions below would report as a wrong reader
+    val missingClasses = sources.flatMap { source =>
+      val relative = genDir.toPath.relativize(source.toPath).toString
+        .replace(File.separatorChar, '/').stripSuffix(".scala")
+      if (new File(genClasses, relative + ".class").isFile) None else Some(relative)
+    }
+    missingClasses must beEmpty
 
     val loader = new URLClassLoader(Array(genClasses.toURI.toURL, testClassesDir.toURI.toURL), getClass.getClassLoader)
     (new DslJson[Any](new DslJson.Settings[Any]().includeServiceLoader(loader)),
@@ -66,6 +77,18 @@ class GeneratorE2ESpec extends Specification {
   }
 
   "generated converters" >> {
+    // the probe is a one-shot latch per DslJson, so isolate it before anything populates
+    // the shared instance's caches
+    "are resolved through the naming convention on a fresh instance" >> {
+      val _ = json // forces the lazily-run generation harness
+      val probeLoader = new URLClassLoader(
+        Array(generatedClasses.toURI.toURL, testClassesDir.toURI.toURL), getClass.getClassLoader)
+      val probeJson = new DslJson[Any](new DslJson.Settings[Any]().includeServiceLoader(probeLoader))
+      probeJson.tryFindReader(classOf[models.TAll]).getClass.getSimpleName must_=== "TAllReader"
+      probeJson.tryFindReader(classOf[models.TConv]).getClass.getSimpleName must_=== "TConvReader"
+      probeJson.tryFindWriter(classOf[models.TConv]).getClass.getSimpleName must_=== "TConvWriter"
+    }
+
     "are discovered and used instead of runtime reflection" >> {
       json.tryFindReader(classOf[models.TAll]).getClass.getSimpleName must_=== "TAllReader"
       json.tryFindWriter(classOf[models.TAll]).getClass.getSimpleName must_=== "TAllWriter"
@@ -1996,6 +2019,9 @@ class GeneratorE2ESpec extends Specification {
     val settings = new Settings()
     settings.classpath.value = cp
     settings.outputDirs.setSingleOutput(out.getAbsolutePath)
+    // the generator writes UTF-8; pin the same encoding for the compiler so the run does not
+    // depend on the platform default charset (a C/POSIX locale is not UTF-8 on JDK 17)
+    settings.encoding.value = "UTF-8"
     val global = new Global(settings)
     val run = new global.Run
     run.compile(sources.map(_.getAbsolutePath).toList)

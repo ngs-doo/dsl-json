@@ -222,12 +222,25 @@ Class level:
   must be distinct
 - `namingStrategy = classOf[X]` — custom property naming; `X` must be a class with a
   no-arg constructor implementing
-  `com.dslplatform.json.processor.NamingStrategy`, receiving one `AttributeInfo` per
-  property and returning the id→JSON-name map. The built-in
-  `com.dslplatform.json.processor.MinifiedNaming` is available too
+  `com.dslplatform.json.processor.NamingStrategy`. It receives one
+  `com.dslplatform.json.processor.PropertyInfo` per property (carrying `ownerName()`,
+  `id()`, `name()`, `alias()`, `alternativeNames()`, `index()`, `mandatory()` and
+  `typeName()`) and returns the JSON name per property, keyed by those same `PropertyInfo`
+  instances; a property absent from the map keeps its own name. The built-ins
+  `MinifiedNaming`, `PascalCaseNaming`, `SnakeCaseNaming` and `CamelCaseNaming` are available
+  too. The older id-keyed `prepareNames(Map<String, AttributeInfo>)` overload still works but
+  is deprecated
 - `minified = true` — deprecated shorthand for the built-in `MinifiedNaming` strategy
   (equivalent to `namingStrategy = classOf[MinifiedNaming]`). The naming strategy is the
   permanent abstraction; the flag is expected to be removed
+
+Build wide naming (optional) — the FQCN of a `NamingStrategy` applied to every
+`@CompiledJson` class; a class level `namingStrategy` overrides it. This is the Scala
+counterpart of the Java processor's `dsljson.naming`:
+
+```scala
+dslJsonNaming := Some("com.dslplatform.json.processor.PascalCaseNaming")
+```
 
 Polymorphism via mixins is supported: `$type` wiring for annotated implementations,
 `deserializeAs` (write-only wiring with the target's reader aliased onto the trait),

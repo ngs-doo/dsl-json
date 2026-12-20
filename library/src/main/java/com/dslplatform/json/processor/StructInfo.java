@@ -259,6 +259,8 @@ public class StructInfo {
 		return (int) hash;
 	}
 
+	/** Deprecated: unused. Kept in sync with {@code JsonReader.calcWeakHash} and {@code DecodePropertyInfo.calcWeakHash}. */
+	@Deprecated
 	public static int calcWeakHash(String name) {
 		final byte[] bytes = name.getBytes(java.nio.charset.StandardCharsets.UTF_8);
 		int hash = 0;

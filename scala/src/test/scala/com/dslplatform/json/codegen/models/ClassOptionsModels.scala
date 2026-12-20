@@ -1,7 +1,7 @@
 package com.dslplatform.json.codegen.models
 
 import com.dslplatform.json.{CompiledJson, JsonAttribute}
-import com.dslplatform.json.processor.{AttributeInfo, NamingStrategy}
+import com.dslplatform.json.processor.{AttributeInfo, NamingStrategy, PropertyInfo}
 
 /** Custom naming strategy: appends a suffix to every property name. */
 class SuffixNaming extends NamingStrategy {
@@ -126,6 +126,25 @@ case class TMinified(
 case class TStrategy(
   value: Int,
   label: String
+)
+
+/** Naming strategy on the keyed API: keys the result by the PropertyInfo instances given in. */
+class PrefixNaming extends NamingStrategy {
+  override def prepareNames(properties: java.util.List[PropertyInfo]): java.util.Map[PropertyInfo, String] = {
+    val result = new java.util.LinkedHashMap[PropertyInfo, String]()
+    val it = properties.iterator()
+    while (it.hasNext) {
+      val p = it.next()
+      if (p.alias() == null) result.put(p, "p_" + p.id())
+    }
+    result
+  }
+}
+
+@CompiledJson(namingStrategy = classOf[PrefixNaming])
+case class TKeyedNaming(
+  value: Int,
+  @JsonAttribute(name = "fixed") label: String
 )
 
 // String does not implement NamingStrategy — the generator must skip the class

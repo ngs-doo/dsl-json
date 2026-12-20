@@ -20,6 +20,7 @@ public class HashNameTest {
 		attributeNameChecksWithBufferSize(4096);
 	}
 
+	@SuppressWarnings("deprecation") // exercises the deprecated weak-hash API on purpose
 	private void attributeNameChecksWithBufferSize(final int bufferSize) throws IOException {
 		final byte[] json = buildJsonWithStatusLabelAtReadLimit(bufferSize);
 		JsonReader<Object> reader = dslJson.newReader(new ByteArrayInputStream(json), new byte[bufferSize]);

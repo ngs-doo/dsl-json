@@ -32,7 +32,7 @@ import scala.reflect.runtime.universe.runtimeMirror
 object Main {
   def main(args: Array[String]): Unit = {
     if (args.length < 2) {
-      System.err.println("usage: Main <outDir> <classesDir> [<classesDir>...] [--unknown=ALLOW|ERROR|WARNING] [--jackson=true|false] [--jsonb=true|false] [--gson=true|false] [--annotation=IMPLICIT|EXPLICIT|NON_JAVA_OR_SCALA] [--ignore=ClassA,ClassB]")
+      System.err.println("usage: Main <outDir> <classesDir> [<classesDir>...] [--unknown=ALLOW|ERROR|WARNING] [--jackson=true|false] [--jsonb=true|false] [--gson=true|false] [--annotation=IMPLICIT|EXPLICIT|NON_JAVA_OR_SCALA] [--naming=<NamingStrategy class>] [--ignore=ClassA,ClassB]")
       sys.exit(2)
     }
     val unknownMode = args.find(_.startsWith("--unknown=")).map(_.substring("--unknown=".length)).getOrElse("WARNING")
@@ -55,6 +55,8 @@ object Main {
       jackson = flag("jackson", ScanOptions.None.jackson),
       jsonb = flag("jsonb", ScanOptions.None.jsonb),
       gson = flag("gson", ScanOptions.None.gson))
+    // build wide naming strategy; a class level namingStrategy on @CompiledJson overrides it
+    val defaultNaming = args.find(_.startsWith("--naming=")).map(_.substring("--naming=".length).trim).filter(_.nonEmpty)
     val servicesDir = args.find(_.startsWith("--services=")).map(_.substring("--services=".length).trim).filter(_.nonEmpty)
     val ignoredClasses = args.find(_.startsWith("--ignore=")).toList
       .flatMap(_.substring("--ignore=".length).split(','))
@@ -111,7 +113,7 @@ object Main {
           for {
             shape <- ModelShape.extract(mirror, cls, probe, mixinClasses, unknownMode, loader, converterRegistry, scan, usage)
             if ModelShape.checkConverters(shape, loader)
-            named <- ModelShape.applyNaming(shape, loader)
+            named <- ModelShape.applyNaming(shape, loader, defaultNaming)
           } yield (cls, named)
         } catch {
           case e: CodegenErrorException =>
@@ -162,7 +164,7 @@ object Main {
         val refShape: Option[CaseClassShape] = cls.flatMap(c =>
           try ModelShape.extract(mirror, c, probe, mixinClasses, unknownMode, loader, converterRegistry, scan)
             .filter(s => !mixinClasses.contains(c) && !c.isEnum)
-            .flatMap(s => ModelShape.applyNaming(s, loader))
+            .flatMap(s => ModelShape.applyNaming(s, loader, defaultNaming))
           catch {
             case e: CodegenErrorException =>
               println(s"[dsl-json] WARNING: implicit converter for ${ref.binaryName} skipped: ${e.getMessage}; runtime reflection will handle this class")

@@ -44,6 +44,7 @@ public class HashCouplingTest {
 	}
 
 	@Test
+	@SuppressWarnings("deprecation") // the weak-hash coupling test outlives the API it guards
 	public void weakHashesAgreeWithReference() {
 		for (String s : NAMES) {
 			assertEquals("runtime calcWeakHash drift for '" + s + "'", referenceWeak(s), DecodePropertyInfo.calcWeakHash(s));

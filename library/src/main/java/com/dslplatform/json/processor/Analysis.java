@@ -17,6 +17,7 @@ public class Analysis {
 	private final AnnotationUsage annotationUsage;
 	private final LogLevel logLevel;
 	private final UnknownTypes unknownTypes;
+	private final @Nullable String defaultNamingStrategy;
 	private final boolean includeFields;
 	private final boolean includeBeanMethods;
 	private final boolean includeExactMethods;
@@ -62,7 +63,7 @@ public class Analysis {
 	}
 
 	public Analysis(ProcessingEnvironment processingEnv, AnnotationUsage annotationUsage, LogLevel logLevel, TypeSupport typeSupport) {
-		this(processingEnv, annotationUsage, logLevel, typeSupport, null, null, null, null, null, null, UnknownTypes.ERROR, true, true, true);
+		this(processingEnv, annotationUsage, logLevel, typeSupport, null, null, null, null, null, null, UnknownTypes.ERROR, true, true, true, null);
 	}
 
 	public Analysis(
@@ -79,7 +80,8 @@ public class Analysis {
 			@Nullable UnknownTypes unknownTypes,
 			boolean includeFields,
 			boolean includeBeanMethods,
-			boolean includeExactMethods) {
+			boolean includeExactMethods,
+			@Nullable String defaultNamingStrategy) {
 		this.annotationUsage = annotationUsage;
 		this.logLevel = logLevel;
 		this.elements = processingEnv.getElementUtils();
@@ -102,6 +104,7 @@ public class Analysis {
 		this.includeFields = includeFields;
 		this.includeBeanMethods = includeBeanMethods;
 		this.includeExactMethods = includeExactMethods;
+		this.defaultNamingStrategy = defaultNamingStrategy;
 		this.baseListType = types.erasure(elements.getTypeElement(List.class.getName()).asType());
 		this.baseSetType = types.erasure(elements.getTypeElement(Set.class.getName()).asType());
 		this.baseMapType = types.erasure(elements.getTypeElement(Map.class.getName()).asType());
@@ -212,6 +215,10 @@ public class Analysis {
 						parentInfo = structs.get(parentType.toString());
 					}
 				}
+			}
+			// before validation, so the checks below and the generated dispatcher see final names
+			if (info.namingStrategy != null) {
+				applyNamingStrategy(info);
 			}
 			if (info.type == ObjectType.CLASS && info.selectedConstructor() == null && info.annotatedFactory == null
 					&& info.builder == null && !info.hasKnownConversion() && info.matchingConstructors != null) {
@@ -639,12 +646,6 @@ public class Analysis {
 								attr.element,
 								attr.annotation);
 					}
-				}
-			}
-			if (info.namingStrategy != null) {
-				Map<String, String> customNames = info.namingStrategy.prepareNames(info.attributes);
-				if (customNames != null) {
-					info.serializedNames.putAll(customNames);
 				}
 			}
 			info.sortAttributes();
@@ -1393,7 +1394,7 @@ public class Analysis {
 				if (annotation != null) {
 					onUnknown = onUnknownValue(annotation);
 					typeSignature = typeSignatureValue(annotation);
-					deserializeAs = deserializeAs(annotation);
+					deserializeAs = deserializeAs(element, annotation);
 					if (deserializeAs != null) {
 						String error = validateDeserializeAs(element, deserializeAs);
 						if (error != null) {
@@ -2572,12 +2573,31 @@ public class Analysis {
 	}
 
 	@Nullable
-	private static TypeElement deserializeAs(AnnotationMirror annotation) {
+	private TypeElement deserializeAs(TypeElement element, AnnotationMirror annotation) {
 		Map<? extends ExecutableElement, ? extends AnnotationValue> values = annotation.getElementValues();
 		for (ExecutableElement ee : values.keySet()) {
 			if (ee.toString().equals("deserializeAs()")) {
-				DeclaredType target = (DeclaredType) values.get(ee).getValue();
-				return (TypeElement) target.asElement();
+				final Object value = values.get(ee).getValue();
+				if (!(value instanceof DeclaredType)) {
+					hasError = true;
+					messager.printMessage(
+						Diagnostic.Kind.ERROR,
+						"Unable to resolve deserializeAs target '" + value + "'. Make sure the target class is on the annotation processor path.",
+						element,
+						annotation);
+					return null;
+				}
+				final Element targetElement = ((DeclaredType) value).asElement();
+				if (!(targetElement instanceof TypeElement)) {
+					hasError = true;
+					messager.printMessage(
+						Diagnostic.Kind.ERROR,
+						"deserializeAs must reference a class: '" + value + "'",
+						element,
+						annotation);
+					return null;
+				}
+				return (TypeElement) targetElement;
 			}
 		}
 		return null;
@@ -2592,7 +2612,18 @@ public class Analysis {
 		String strategyName = null;
 		for (ExecutableElement ee : values.keySet()) {
 			if (ee.toString().equals("namingStrategy()")) {
-				DeclaredType target = (DeclaredType) values.get(ee).getValue();
+				// an unresolvable class value is not a DeclaredType; casting would kill the compilation
+				final Object value = values.get(ee).getValue();
+				if (!(value instanceof DeclaredType)) {
+					hasError = true;
+					messager.printMessage(
+						Diagnostic.Kind.ERROR,
+						"Unable to resolve naming strategy '" + value + "'. Make sure the naming strategy class is on the annotation processor path.",
+						element,
+						annotation);
+					return null;
+				}
+				DeclaredType target = (DeclaredType) value;
 				Element targetElement = target.asElement();
 				if (targetElement instanceof TypeElement) {
 					strategyName = elements.getBinaryName((TypeElement) targetElement).toString();
@@ -2605,7 +2636,11 @@ public class Analysis {
 		if (strategyName == null && isMinified(annotation)) {
 			strategyName = MinifiedNaming.class.getName();
 		}
-		if (strategyName == null || NamingStrategy.class.getName().equals(strategyName)) return null;
+		// the class level annotation wins; otherwise fall back to the build wide option
+		if (strategyName == null || NamingStrategy.class.getName().equals(strategyName)) {
+			strategyName = defaultNamingStrategy;
+		}
+		if (strategyName == null) return null;
 		NamingStrategy strategy = namingCache.get(strategyName);
 		if (strategy != null) return strategy;
 		try {
@@ -2627,6 +2662,85 @@ public class Analysis {
 		}
 		namingCache.put(strategyName, strategy);
 		return strategy;
+	}
+
+	/**
+	 * Applies the naming strategy to a struct: builds the property views, collects the
+	 * returned names into serializedNames and validates the result. The new keyed-by-PropertyInfo
+	 * API is preferred; a strategy which only implements the deprecated id keyed overload is
+	 * bridged onto it.
+	 */
+	private void applyNamingStrategy(StructInfo info) {
+		final NamingStrategy strategy = info.namingStrategy;
+		final List<AttributeInfo> attributes = new ArrayList<AttributeInfo>(info.attributes.values());
+		final List<PropertyInfo> properties = new ArrayList<PropertyInfo>(attributes.size());
+		final Map<PropertyInfo, AttributeInfo> byProperty = new HashMap<PropertyInfo, AttributeInfo>();
+		final Map<String, AttributeInfo> byId = new LinkedHashMap<String, AttributeInfo>();
+		for (AttributeInfo attr : attributes) {
+			PropertyInfo property = PropertyInfo.of(attr, info.binaryName);
+			properties.add(property);
+			byProperty.put(property, attr);
+			byId.put(property.id(), attr);
+		}
+		Map<PropertyInfo, String> names = strategy.prepareNames(properties);
+		if (names != null) {
+			for (Map.Entry<PropertyInfo, String> entry : names.entrySet()) {
+				AttributeInfo attr = byProperty.get(entry.getKey());
+				if (attr == null) {
+					messager.printMessage(
+						Diagnostic.Kind.WARNING,
+						"Naming strategy returned a name for an unknown property: '" + entry.getKey() + "'. The entry is ignored.",
+						info.element,
+						info.annotation);
+					} else if (entry.getValue() != null) {
+						info.serializedNames.put(attr.id, entry.getValue());
+					}
+			}
+		} else {
+			applyLegacyNamingStrategy(info, strategy, byId);
+		}
+		validateNaming(info);
+	}
+
+	/**
+	 * Bridges a strategy which only implements the deprecated id keyed overload. Kept for
+	 * compatibility; the keyed overload is the supported API.
+	 */
+	@SuppressWarnings("deprecation")
+	private void applyLegacyNamingStrategy(StructInfo info, NamingStrategy strategy, Map<String, AttributeInfo> byId) {
+		Map<String, String> names = strategy.prepareNames(byId);
+		if (names == null) return;
+		for (Map.Entry<String, String> entry : names.entrySet()) {
+			AttributeInfo attr = byId.get(entry.getKey());
+			if (attr == null) {
+				messager.printMessage(
+					Diagnostic.Kind.WARNING,
+					"Naming strategy returned a name for an unknown property: '" + entry.getKey() + "'. The entry is ignored.",
+					info.element,
+					info.annotation);
+				} else if (entry.getValue() != null) {
+					info.serializedNames.put(attr.id, entry.getValue());
+				}
+		}
+	}
+
+	/**
+	 * Rejects a strategy which maps several properties onto the same wire name: the generated
+	 * converter would write both keys and read into only one of them.
+	 */
+	private void validateNaming(StructInfo info) {
+		final Set<String> seen = new HashSet<String>();
+		for (AttributeInfo attr : info.attributes.values()) {
+			final String name = info.propertyName(attr);
+			if (!seen.add(name)) {
+				hasError = true;
+				messager.printMessage(
+					Diagnostic.Kind.ERROR,
+					"Naming strategy produced duplicate JSON property name '" + name + "' for '" + info.binaryName + "'. Each property must map to a distinct name.",
+					info.element,
+					info.annotation);
+				}
+		}
 	}
 
 	private static String classDiscriminator(@Nullable AnnotationMirror annotation) {

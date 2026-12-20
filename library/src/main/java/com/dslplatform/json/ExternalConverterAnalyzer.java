@@ -16,8 +16,22 @@ class ExternalConverterAnalyzer {
 	}
 
 	synchronized boolean tryFindConverter(Class<?> manifest, DslJson<?> dslJson) {
+		if (!lookedUpClasses.add(manifest.getName())) return false;
+		return apply(manifest, dslJson);
+	}
+
+	/**
+	 * Lookup without the one-shot latch. {@link #tryFindConverter} records a miss permanently so
+	 * converter-less types are not re-scanned on every lookup; a query must not spend that
+	 * budget, or one miss would disable the converter for good.
+	 */
+	synchronized boolean canApply(Class<?> manifest, DslJson<?> dslJson) {
+		return apply(manifest, dslJson);
+	}
+
+	private boolean apply(Class<?> manifest, DslJson<?> dslJson) {
 		final String className = manifest.getName();
-		if (!lookedUpClasses.add(className)) return false;
+		if (appliedClasses.contains(className)) return true;
 		String[] converterClassNames = resolveExternalConverterClassNames(className);
 		for (ClassLoader cl : classLoaders) {
 			for (String ccn : converterClassNames) {

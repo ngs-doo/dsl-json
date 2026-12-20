@@ -1,6 +1,11 @@
 package com.dslplatform.json;
 
+import com.dslplatform.json.processor.CamelCaseNaming;
+import com.dslplatform.json.processor.MinifiedNaming;
 import com.dslplatform.json.processor.NamingStrategy;
+import com.dslplatform.json.processor.PascalCaseNaming;
+import com.dslplatform.json.processor.PropertyInfo;
+import com.dslplatform.json.processor.SnakeCaseNaming;
 
 import java.lang.annotation.*;
 
@@ -91,10 +96,25 @@ public @interface CompiledJson {
 		EXPLICIT
 	}
 
+	/**
+	 * Customizes JSON property names for this class through a {@link NamingStrategy}.
+	 * <p>
+	 * Renaming happens while the converter is generated, so the names are baked into the
+	 * generated code and the strategy is not needed at runtime. Explicitly named properties
+	 * keep their name and {@link JsonAttribute#alternativeNames()} are never renamed, so
+	 * payloads written with the previous names stay readable.
+	 * <p>
+	 * A build wide default can be set through the {@code dsljson.naming} processor option
+	 * (sbt: {@code dslJsonNaming}); this annotation overrides it for the annotated class.
+	 * {@link MinifiedNaming}, {@link PascalCaseNaming}, {@link SnakeCaseNaming} and
+	 * {@link CamelCaseNaming} are built in.
+	 *
+	 * @return naming strategy, or {@link NamingStrategy} for none
+	 */
 	Class namingStrategy() default NamingStrategy.class;
 
 	/**
-	 * Deprecated: use namingStrategy = MinifiedNames.class instead
+	 * Deprecated: use namingStrategy = MinifiedNaming.class instead
 	 *
 	 * JSON attribute names can be minified using builtin simplistic algorithm
 	 * which results in smaller JSON and faster processing.

@@ -80,6 +80,8 @@ object DslJsonPlugin extends AutoPlugin {
       "Also write META-INF/services/com.dslplatform.json.Configuration listing the generated converters — eager registration through includeServiceLoader() instead of the lazy naming-convention probe. Off by default: the convention needs no build wiring. When on, the build must put dslJsonServiceDirectory on the resource path (Compile / unmanagedResourceDirectories)")
     val dslJsonServiceDirectory = settingKey[File](
       "Resource root the service file is written into (kept apart from dslJsonGeneratedDirectory, whose .scala sources must not reach the classpath)")
+    val dslJsonNaming = settingKey[Option[String]](
+      "Build wide property naming strategy — FQCN of a com.dslplatform.json.processor.NamingStrategy implementation with a no-arg constructor, applied to every @CompiledJson class. A class level namingStrategy on @CompiledJson overrides it. Built ins: com.dslplatform.json.processor.MinifiedNaming|PascalCaseNaming|SnakeCaseNaming|CamelCaseNaming")
     val dslJsonIgnoreClasses = settingKey[Seq[String]](
       "Classes the generator skips entirely — listed FQCNs are filtered before extraction, so even hard-error shapes (unreachable @JsonCreator members, invalid converter usage) stay out of the build and the runtime analyzers keep serving them. Names may use '.' or '$' for nesting; also excludes them from implicit discovery")
   }
@@ -94,6 +96,7 @@ object DslJsonPlugin extends AutoPlugin {
     dslJsonJsonb := false,
     dslJsonGson := false,
     dslJsonAnnotationUsage := com.dslplatform.json.sbt.AnnotationUsage.Implicit,
+    dslJsonNaming := None,
     dslJsonIgnoreClasses := Seq.empty,
     dslJsonServices := false,
     // sbt silently drops plugin-provided additions to unmanagedSourceDirectories
@@ -124,6 +127,7 @@ object DslJsonPlugin extends AutoPlugin {
       val scanFlags = Seq("--jackson=" + dslJsonJackson.value, "--jsonb=" + dslJsonJsonb.value, "--gson=" + dslJsonGson.value)
       val serviceDir = dslJsonServiceDirectory.value
       val usageFlag = Seq("--annotation=" + dslJsonAnnotationUsage.value.flag)
+      val namingFlag = dslJsonNaming.value.toList.map("--naming=" + _)
       val ignoreFlag =
         if (dslJsonIgnoreClasses.value.isEmpty) Seq.empty
         else Seq("--ignore=" + dslJsonIgnoreClasses.value.mkString(","))
@@ -134,7 +138,7 @@ object DslJsonPlugin extends AutoPlugin {
       val cmd = Seq(
         javaCmd, "-cp", forkCp,
         "com.dslplatform.json.codegen.Main",
-        outDir.getAbsolutePath, classDir.getAbsolutePath) ++ unknownFlag ++ scanFlags ++ usageFlag ++ serviceFlags ++ ignoreFlag
+        outDir.getAbsolutePath, classDir.getAbsolutePath) ++ unknownFlag ++ scanFlags ++ usageFlag ++ namingFlag ++ serviceFlags ++ ignoreFlag
 
       log.info("[dsl-json] generating converters into " + outDir)
       val out = new StringBuilder

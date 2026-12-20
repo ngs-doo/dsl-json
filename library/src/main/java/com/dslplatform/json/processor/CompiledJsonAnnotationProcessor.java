@@ -51,7 +51,8 @@ public class CompiledJsonAnnotationProcessor extends AbstractProcessor {
 		JSONB("dsljson.jsonb"),
 		CONFIGURATION("dsljson.configuration"),
 		NULLABLE("dsljson.nullable"),
-		GENERATED_MARKER("dsljson.generatedmarker");
+		GENERATED_MARKER("dsljson.generatedmarker"),
+		NAMING("dsljson.naming");
 
 		final String value;
 
@@ -138,6 +139,7 @@ public class CompiledJsonAnnotationProcessor extends AbstractProcessor {
 	private boolean withJsonb = false;
 	private boolean withNullable = true;
 	private String configurationFileName = null;
+	private @Nullable String defaultNamingStrategy = null;
 	private String generatedMarker = null;
 
 	private TypeElement jacksonCreatorElement;
@@ -176,6 +178,10 @@ public class CompiledJsonAnnotationProcessor extends AbstractProcessor {
 		String nul = options.get(Options.NULLABLE.value);
 		if (nul != null && nul.length() > 0) {
 			withNullable = Boolean.parseBoolean(nul);
+		}
+		String nam = options.get(Options.NAMING.value);
+		if (nam != null && nam.length() > 0) {
+			defaultNamingStrategy = nam;
 		}
 		if (options.containsKey(Options.GENERATED_MARKER.value)) {
 			String gm = options.get(Options.GENERATED_MARKER.value);
@@ -271,7 +277,8 @@ public class CompiledJsonAnnotationProcessor extends AbstractProcessor {
 				unknownTypes,
 				true,
 				true,
-				true);
+				true,
+				defaultNamingStrategy);
 		Set<? extends Element> compiledJsons = roundEnv.getElementsAnnotatedWith(analysis.compiledJsonElement);
 		Set<? extends Element> jacksonCreators = withJackson && jacksonCreatorElement != null ? roundEnv.getElementsAnnotatedWith(jacksonCreatorElement) : new HashSet<>();
 		Set<? extends Element> jsonbCreators = withJsonb && jsonbCreatorElement != null ? roundEnv.getElementsAnnotatedWith(jsonbCreatorElement) : new HashSet<>();

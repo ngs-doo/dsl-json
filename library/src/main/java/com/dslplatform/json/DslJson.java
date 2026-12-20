@@ -147,7 +147,7 @@ public class DslJson<TContext> implements UnknownSerializer, TypeLookup {
 		private final List<ConverterFactory<JsonWriter.WriteObject>> writerFactories = new ArrayList<ConverterFactory<JsonWriter.WriteObject>>();
 		private final List<ConverterFactory<JsonReader.ReadObject>> readerFactories = new ArrayList<ConverterFactory<JsonReader.ReadObject>>();
 		private final List<ConverterFactory<JsonReader.BindObject>> binderFactories = new ArrayList<ConverterFactory<JsonReader.BindObject>>();
-		private final Set<ClassLoader> classLoaders = new HashSet<ClassLoader>();
+		private final Set<ClassLoader> classLoaders = new LinkedHashSet<ClassLoader>();
 		private final Map<Class<? extends Annotation>, Boolean> creatorMarkers = new HashMap<Class<? extends Annotation>, Boolean>();
 
 		/**
@@ -1216,7 +1216,7 @@ public class DslJson<TContext> implements UnknownSerializer, TypeLookup {
 	 */
 	boolean canServeWithoutReflection(final Class<?> raw) {
 		if (JsonObject.class.isAssignableFrom(raw)) return true;
-		return externalConverterAnalyzer.tryFindConverter(raw, this);
+		return externalConverterAnalyzer.canApply(raw, this);
 	}
 
 	/**

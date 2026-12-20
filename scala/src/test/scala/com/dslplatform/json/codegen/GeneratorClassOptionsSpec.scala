@@ -216,6 +216,26 @@ class GeneratorClassOptionsSpec extends Specification {
       ModelShape.applyNaming(shape, loader) must beNone
     }
 
+    "applies strategies on the keyed API" >> {
+      val shape = ModelShape.applyNaming(shapeOfChecked(classOf[models.TKeyedNaming]), loader).getOrElse(sys.error("expected naming"))
+      // the keyed strategy renames the implicit property and leaves the explicit one alone
+      shape.fields.map(f => (f.name, f.jsonName)) must_=== Seq("value" -> "p_value", "label" -> "fixed")
+    }
+
+    "applies the build wide default when the class has no strategy" >> {
+      val shape = ModelShape
+        .applyNaming(shapeOfChecked(classOf[models.TAll]), loader, Some("com.dslplatform.json.codegen.models.PrefixNaming"))
+        .getOrElse(sys.error("expected naming"))
+      shape.fields.map(_.jsonName) must_=== Seq("p_i", "p_l", "p_d", "p_b", "p_s", "p_o", "p_oi", "p_n")
+    }
+
+    "prefers the class level strategy over the build wide default" >> {
+      val shape = ModelShape
+        .applyNaming(shapeOfChecked(classOf[models.TStrategy]), loader, Some("com.dslplatform.json.codegen.models.PrefixNaming"))
+        .getOrElse(sys.error("expected naming"))
+      shape.fields.map(f => (f.name, f.jsonName)) must_=== Seq("value" -> "value_x", "label" -> "label_x")
+    }
+
     "keeps explicit names (aliases pass through MinifiedNaming unchanged)" >> {
       val shape = shapeOfChecked(classOf[models.TAttr]).copy(namingStrategy = Some("com.dslplatform.json.processor.MinifiedNaming"))
       val named = ModelShape.applyNaming(shape, loader).getOrElse(sys.error("expected naming"))

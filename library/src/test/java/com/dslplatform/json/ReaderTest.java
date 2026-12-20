@@ -297,6 +297,7 @@ public class ReaderTest {
 	}
 
 	@Test
+	@SuppressWarnings("deprecation") // exercises the deprecated weak-hash API on purpose
 	public void hashValueWithEscapingDoubleQuote() throws IOException {
 		byte[] bytes = "{\"x\\\"y\":1}".getBytes("UTF-8");
 		JsonReader<Object> reader = dslJson.newReader().process(bytes, bytes.length);
@@ -392,6 +393,7 @@ public class ReaderTest {
 	}
 
 	@Test
+	@SuppressWarnings("deprecation") // exercises the deprecated weak-hash API on purpose
 	public void handleErrorsWithKeyQuoting() throws IOException {
 		byte[] bytes = "{\"x\\\"   ".getBytes("UTF-8");
 		JsonReader<Object> reader = dslJson.newReader().process(bytes, bytes.length);

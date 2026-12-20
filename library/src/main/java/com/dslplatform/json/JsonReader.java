@@ -848,6 +848,11 @@ public final class JsonReader<TContext> {
 		return hash;
 	}
 
+	/**
+	 * Deprecated: unused. Dispatch runs on the FNV-1a hash from {@link #fillName()}; this byte-sum
+	 * prefilter belonged to an earlier two-level dispatch which is no longer emitted.
+	 */
+	@Deprecated
 	public final int fillNameWeakHash() throws IOException {
 		final int hash = calcWeakHash();
 		preserveName = nameEnd != -1;
@@ -902,6 +907,8 @@ public final class JsonReader<TContext> {
 		return (int) hash;
 	}
 
+	/** Deprecated: unused, see {@link #fillNameWeakHash()}. */
+	@Deprecated
 	public final int calcWeakHash() throws IOException {
 		if (last != '"') throw newParseError("Expecting '\"' for attribute name start");
 		tokenStart = currentIndex;

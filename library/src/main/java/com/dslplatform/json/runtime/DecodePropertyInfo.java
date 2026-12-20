@@ -41,6 +41,8 @@ public class DecodePropertyInfo<T> {
 
 	public final String name;
 	public final int hash;
+	/** Deprecated: unused. */
+	@Deprecated
 	public final int weakHash;
 	public final boolean exactName;
 	public final boolean mandatory;
@@ -66,6 +68,8 @@ public class DecodePropertyInfo<T> {
 		return (int) hash;
 	}
 
+	/** Deprecated: unused. Must stay identical to {@code JsonReader.calcWeakHash} and {@code StructInfo.calcWeakHash}. */
+	@Deprecated
 	static int calcWeakHash(String name) {
 		final byte[] bytes = name.getBytes(StandardCharsets.UTF_8);
 		int hash = 0;

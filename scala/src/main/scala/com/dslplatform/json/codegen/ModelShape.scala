@@ -1,7 +1,7 @@
 package com.dslplatform.json.codegen
 
 import com.dslplatform.json.{DslJson, JsonAttribute}
-import com.dslplatform.json.processor.{AttributeInfo, MinifiedNaming, NamingStrategy}
+import com.dslplatform.json.processor.{AttributeInfo, MinifiedNaming, NamingStrategy, PropertyInfo}
 
 import javax.lang.model.element.Name
 import javax.lang.model.`type`.{TypeKind, TypeMirror}
@@ -1377,12 +1377,21 @@ object ModelShape {
 
   /**
    * Applies the naming strategy (instantiated through the generator classloader) by
-   * rewriting property JSON names — the contract mirrors Java: AttributeInfo per property
-   * → serialized name; null = no renaming; failures skip the class.
+   * rewriting property JSON names. The strategy is resolved per class: the class level
+   * `namingStrategy` wins, otherwise `defaultNaming` (the generator `--naming=` option,
+   * sbt `dslJsonNaming`). Failures skip the class and fall back to runtime reflection.
+   *
+   * The supported contract is the keyed one — `List[PropertyInfo]` in, a map keyed by those
+   * same instances out, so a returned name always belongs to an unambiguous property.
+   * A strategy which only implements the deprecated id-keyed overload is bridged onto it.
    */
-  def applyNaming(shape: CaseClassShape, loader: ClassLoader): Option[CaseClassShape] = {
-    if (shape.namingStrategy.isEmpty) return Some(shape)
-    val fqcn = shape.namingStrategy.get
+  def applyNaming(
+    shape: CaseClassShape,
+    loader: ClassLoader,
+    defaultNaming: Option[String] = None): Option[CaseClassShape] = {
+    val configured = shape.namingStrategy.orElse(defaultNaming)
+    if (configured.isEmpty) return Some(shape)
+    val fqcn = configured.get
     val strategy =
       try {
         val cls = Class.forName(fqcn, false, loader)
@@ -1397,22 +1406,63 @@ object ModelShape {
           warn(s"unable to create an instance of NamingStrategy $fqcn (${e.getMessage}); runtime reflection will handle the annotated class")
           return None
       }
+    val properties = new java.util.ArrayList[PropertyInfo](shape.fields.size)
+    shape.fields.foreach(f => properties.add(propertyInfo(f, shape.binaryName)))
     val names =
-      try {
-        val attrs = new java.util.LinkedHashMap[String, AttributeInfo]()
-        shape.fields.foreach(f => attrs.put(propertyId(f), attributeInfo(f)))
-        strategy.prepareNames(attrs)
-      } catch {
+      try strategy.prepareNames(properties)
+      catch {
         case e: Throwable =>
           warn(s"naming strategy $fqcn failed (${e.getMessage}); runtime reflection will handle the annotated class")
           return None
       }
-    if (names == null) return Some(shape)
-    val renamed = shape.fields.map { f =>
+    val renamed =
+      if (names != null) {
+        import scala.collection.JavaConverters._
+        val byId = names.asScala.map { case (p, n) => (p.id(), n) }.toMap
+        shape.fields.map { f =>
+          byId.get(propertyId(f)) match {
+            case Some(mapped) => f.copy(jsonName = mapped)
+            case None => f
+          }
+        }
+      } else applyLegacyNaming(shape, strategy)
+    Some(shape.copy(fields = renamed))
+  }
+
+  /**
+   * Bridges a strategy which only implements the deprecated id-keyed overload. The framework
+   * hands it processor `AttributeInfo` instances, which do not exist at generation time, so
+   * they are fabricated through proxies; new strategies should use the keyed API instead.
+   */
+  private def applyLegacyNaming(shape: CaseClassShape, strategy: NamingStrategy): Seq[FieldShape] = {
+    val attrs = new java.util.LinkedHashMap[String, AttributeInfo]()
+    shape.fields.foreach(f => attrs.put(propertyId(f), attributeInfo(f)))
+    val names =
+      try strategy.prepareNames(attrs)
+      catch {
+        case e: Throwable =>
+          warn(s"naming strategy failed (${e.getMessage}); runtime reflection will handle the annotated class")
+          return shape.fields
+      }
+    if (names == null) return shape.fields
+    shape.fields.map { f =>
       val mapped = names.get(propertyId(f))
       if (mapped != null) f.copy(jsonName = mapped) else f
     }
-    Some(shape.copy(fields = renamed))
+  }
+
+  /** Framework-only property view handed to a naming strategy. */
+  private def propertyInfo(f: FieldShape, ownerName: String): PropertyInfo = {
+    import scala.collection.JavaConverters._
+    new PropertyInfo(
+      ownerName,
+      propertyId(f),
+      f.name,
+      if (f.explicitName) f.jsonName else null,
+      f.altNames.toList.asJava,
+      f.index,
+      f.mandatory,
+      if (f.declaredType.nonEmpty) f.declaredType else f.name)
   }
 
   /** Java AttributeInfo id: the explicit alias when present, otherwise the property name. */
