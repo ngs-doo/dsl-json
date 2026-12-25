@@ -154,17 +154,20 @@ public final class JsonWriter {
 		final byte[] _result = buffer;
 		_result[position] = QUOTE;
 		int cur = position + 1;
-		for (int i = 0; i < len; i++) {
+		int i = 0;
+		while (i < len) {
 			final char c = value.charAt(i);
 			if (c > 31 && c != '"' && c != '\\' && c < 126) {
-				_result[cur++] = (byte) c;
+				i++;
 			} else {
-				writeQuotedString(value, i, cur, len);
+				value.getBytes(0, i, _result, cur);
+				writeQuotedString(value, i, cur + i, len);
 				return;
 			}
 		}
-		_result[cur] = QUOTE;
-		position = cur + 1;
+		value.getBytes(0, len, _result, cur);
+		_result[cur + len] = QUOTE;
+		position = cur + len + 1;
 	}
 
 	/**
@@ -410,11 +413,7 @@ public final class JsonWriter {
 		if (position + len >= buffer.length) {
 			enlargeOrFlush(position, len);
 		}
-		final int p = position;
-		final byte[] _result = buffer;
-		for (int i = 0; i < buf.length; i++) {
-			_result[p + i] = buf[i];
-		}
+		System.arraycopy(buf, 0, buffer, position, buf.length);
 		position += len;
 	}
 
@@ -429,11 +428,7 @@ public final class JsonWriter {
 		if (position + len >= buffer.length) {
 			enlargeOrFlush(position, len);
 		}
-		final int p = position;
-		final byte[] _result = buffer;
-		for (int i = 0; i < len; i++) {
-			_result[p + i] = buf[i];
-		}
+		System.arraycopy(buf, 0, buffer, position, len);
 		position += len;
 	}
 
