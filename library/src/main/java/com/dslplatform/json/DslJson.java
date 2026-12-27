@@ -101,6 +101,7 @@ public class DslJson<TContext> implements UnknownSerializer, TypeLookup {
 	private final JsonReader.UnknownNumberParsing unknownNumbers;
 	private final int maxNumberDigits;
 	private final int maxStringSize;
+	private final int maxNestingDepth;
 	protected final ThreadLocal<JsonWriter> localWriter;
 	protected final ThreadLocal<JsonReader> localReader;
 	private final ExternalConverterAnalyzer externalConverterAnalyzer;
@@ -143,6 +144,7 @@ public class DslJson<TContext> implements UnknownSerializer, TypeLookup {
 		private JsonReader.UnknownNumberParsing unknownNumbers = JsonReader.UnknownNumberParsing.LONG_AND_BIGDECIMAL;
 		private int maxNumberDigits = 512;
 		private int maxStringBuffer = 128 * 1024 * 1024;
+		private int maxNestingDepth = 1000;
 		private final List<Configuration> configurations = new ArrayList<Configuration>();
 		private final List<ConverterFactory<JsonWriter.WriteObject>> writerFactories = new ArrayList<ConverterFactory<JsonWriter.WriteObject>>();
 		private final List<ConverterFactory<JsonReader.ReadObject>> readerFactories = new ArrayList<ConverterFactory<JsonReader.ReadObject>>();
@@ -434,6 +436,19 @@ public class DslJson<TContext> implements UnknownSerializer, TypeLookup {
 		}
 
 		/**
+		 * Specify maximum allowed nesting depth for nested arrays and objects.
+		 * Default is 1000. To protect against malicious inputs, maximum allowed nesting depth can be reduced.
+		 *
+		 * @param size maximum allowed nesting depth
+		 * @return itself
+		 */
+		public Settings<TContext> limitNestingDepth(int size) {
+			if (size < 1) throw new IllegalArgumentException("size can't be smaller than 1");
+			this.maxNestingDepth = size;
+			return this;
+		}
+
+		/**
 		 * When there are multiple constructors, pick the one marked with annotation.
 		 * When markers is allowed on non public targets, attempt at visibility change will be done in runtime.
 		 *
@@ -528,7 +543,7 @@ public class DslJson<TContext> implements UnknownSerializer, TypeLookup {
 		this.localReader = new ThreadLocal<JsonReader>() {
 			@Override
 			protected JsonReader initialValue() {
-				return new JsonReader<TContext>(new byte[4096], 4096, self.context, new char[64], self.keyCache, self.valuesCache, self, self.errorInfo, self.unknownNumbers, self.maxNumberDigits, self.maxStringSize);
+				return new JsonReader<TContext>(new byte[4096], 4096, self.context, new char[64], self.keyCache, self.valuesCache, self, self.errorInfo, self.unknownNumbers, self.maxNumberDigits, self.maxStringSize, self.maxNestingDepth);
 			}
 		};
 		this.context = settings.context;
@@ -543,6 +558,7 @@ public class DslJson<TContext> implements UnknownSerializer, TypeLookup {
 		this.errorInfo = settings.errorInfo;
 		this.maxNumberDigits = settings.maxNumberDigits;
 		this.maxStringSize = settings.maxStringBuffer;
+		this.maxNestingDepth = settings.maxNestingDepth;
 		this.writerFactories.addAll(settings.writerFactories);
 		this.settingsWriters = settings.writerFactories.size();
 		this.readerFactories.addAll(settings.readerFactories);
@@ -687,7 +703,7 @@ public class DslJson<TContext> implements UnknownSerializer, TypeLookup {
 	 * @return bound reader
 	 */
 	public JsonReader<TContext> newReader() {
-		return new JsonReader<TContext>(new byte[4096], 4096, context, new char[64], keyCache, valuesCache, this, errorInfo, unknownNumbers, maxNumberDigits, maxStringSize);
+		return new JsonReader<TContext>(new byte[4096], 4096, context, new char[64], keyCache, valuesCache, this, errorInfo, unknownNumbers, maxNumberDigits, maxStringSize, maxNestingDepth);
 	}
 
 	/**
@@ -699,7 +715,7 @@ public class DslJson<TContext> implements UnknownSerializer, TypeLookup {
 	 * @return bound reader
 	 */
 	public JsonReader<TContext> newReader(byte[] bytes) {
-		return new JsonReader<TContext>(bytes, bytes.length, context, new char[64], keyCache, valuesCache, this, errorInfo, unknownNumbers, maxNumberDigits, maxStringSize);
+		return new JsonReader<TContext>(bytes, bytes.length, context, new char[64], keyCache, valuesCache, this, errorInfo, unknownNumbers, maxNumberDigits, maxStringSize, maxNestingDepth);
 	}
 
 	/**
@@ -712,7 +728,7 @@ public class DslJson<TContext> implements UnknownSerializer, TypeLookup {
 	 * @return bound reader
 	 */
 	public JsonReader<TContext> newReader(byte[] bytes, int length) {
-		return new JsonReader<TContext>(bytes, length, context, new char[64], keyCache, valuesCache, this, errorInfo, unknownNumbers, maxNumberDigits, maxStringSize);
+		return new JsonReader<TContext>(bytes, length, context, new char[64], keyCache, valuesCache, this, errorInfo, unknownNumbers, maxNumberDigits, maxStringSize, maxNestingDepth);
 	}
 
 
@@ -728,7 +744,7 @@ public class DslJson<TContext> implements UnknownSerializer, TypeLookup {
 	 * @return bound reader
 	 */
 	public JsonReader<TContext> newReader(byte[] bytes, int length, char[] tmp) {
-		return new JsonReader<TContext>(bytes, length, context, tmp, keyCache, valuesCache, this, errorInfo, unknownNumbers, maxNumberDigits, maxStringSize);
+		return new JsonReader<TContext>(bytes, length, context, tmp, keyCache, valuesCache, this, errorInfo, unknownNumbers, maxNumberDigits, maxStringSize, maxNestingDepth);
 	}
 
 	/**
@@ -760,7 +776,7 @@ public class DslJson<TContext> implements UnknownSerializer, TypeLookup {
 	@Deprecated
 	public JsonReader<TContext> newReader(String input) {
 		final byte[] bytes = input.getBytes(StandardCharsets.UTF_8);
-		return new JsonReader<TContext>(bytes, bytes.length, context, new char[64], keyCache, valuesCache, this, errorInfo, unknownNumbers, maxNumberDigits, maxStringSize);
+		return new JsonReader<TContext>(bytes, bytes.length, context, new char[64], keyCache, valuesCache, this, errorInfo, unknownNumbers, maxNumberDigits, maxStringSize, maxNestingDepth);
 	}
 
 	private static void loadDefaultConverters(final DslJson json, Set<ClassLoader> loaders, final String name) {
