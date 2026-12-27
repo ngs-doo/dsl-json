@@ -66,7 +66,7 @@ To use annotation processor it is sufficient to just reference the library:
     <dependency>
       <groupId>com.dslplatform</groupId>
       <artifactId>dsl-json</artifactId>
-      <version>2.1.0</version>
+      <version>2.2.0</version>
     </dependency>
 
 For use in Android, Gradle can be configured with:
@@ -78,8 +78,8 @@ For use in Android, Gradle can be configured with:
       }
     }
     dependencies {
-      compile 'com.dslplatform:dsl-json:2.1.0'
-      annotationProcessor 'com.dslplatform:dsl-json:2.1.0'
+      compile 'com.dslplatform:dsl-json:2.2.0'
+      annotationProcessor 'com.dslplatform:dsl-json:2.2.0'
       provided 'javax.json.bind:javax.json.bind-api:1.0'
     }
 
@@ -204,6 +204,46 @@ Library has several serialization modes:
 Best serialization performance can be obtained with combination of minimal serialization and minified property names/aliases or array format.
 Object and array formats can be combined. POJO can support both formats at once.
 
+## Property naming
+
+JSON property names are decided at compile time, so a naming strategy costs nothing per call
+and is not needed at runtime.
+
+A strategy is a class with a public no-argument constructor implementing
+`com.dslplatform.json.processor.NamingStrategy`:
+
+    public class PascalCaseNaming implements NamingStrategy {
+        @Override
+        public Map<PropertyInfo, String> prepareNames(List<PropertyInfo> properties) {
+            Map<PropertyInfo, String> result = new LinkedHashMap<>();
+            for (PropertyInfo p : properties) {
+                if (p.alias() != null) continue; // explicit @JsonAttribute(name) wins
+                result.put(p, Character.toUpperCase(p.id().charAt(0)) + p.id().substring(1));
+            }
+            return result;
+        }
+    }
+
+The returned map is keyed by the very `PropertyInfo` instances that were passed in, so a
+returned name always belongs to an unambiguous property. A property absent from the map — or
+mapped to null — keeps its own name, which makes partial renaming the normal case. Each
+`PropertyInfo` also carries `ownerName()` (the binary name of the class), `name()`, `alias()`,
+`alternativeNames()`, `index()`, `mandatory()` and `typeName()`, so a strategy can branch per
+class or package.
+
+`MinifiedNaming`, `PascalCaseNaming`, `SnakeCaseNaming` and `CamelCaseNaming` are built in.
+A strategy is attached per class, or for the whole compilation:
+
+    @CompiledJson(namingStrategy = PascalCaseNaming.class)   // per class
+    -Adsljson.naming=com.acme.PascalCaseNaming               // build wide (Maven compilerArgs)
+
+The class level annotation overrides the build wide option. Explicitly named properties
+(`@JsonAttribute(name = ...)`) keep their name and `alternativeNames` are never renamed, so
+payloads written with the previous names stay readable.
+
+Note that naming is a compile time concern: a class which falls back to runtime analysis keeps
+its Java property names.
+
 ## Benchmarks
 
 Independent benchmarks can validate the performance of DSL-JSON library:
@@ -320,7 +360,15 @@ To avoid some Java/Scala conversion issues it's best to use Scala specific API v
 
 For SBT dependency can be added as:
 
-    libraryDependencies += "com.dslplatform" %% "dsl-json-scala" % "2.1.0"
+    libraryDependencies += "com.dslplatform" %% "dsl-json-scala" % "2.2.0"
+
+Scala types can also be bound at compile time: the generator in [scala/](scala) emits converter
+sources for `@CompiledJson` annotated classes, and the `sbt-dsl-json` plugin wires that into a
+build. [scala/README.md](scala/README.md) covers what the generator supports,
+[sbt-dsl-json/README.md](sbt-dsl-json/README.md) the build setup. Classes that are not annotated
+keep using runtime analysis.
+
+    addSbtPlugin("com.dslplatform" % "sbt-dsl-json" % "2.2.0")   // in project/plugins.sbt
 
 ## FAQ
 

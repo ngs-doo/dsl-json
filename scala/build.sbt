@@ -91,8 +91,7 @@ val publishSettings = Seq(
       <developers>
         <developer>
           <id>zapov</id>
-          <name>Rikard Paveli&#263;
-          </name>
+          <name>Rikard Paveli&#263;</name>
           <url>https://github.com/zapov</url>
         </developer>
       </developers>

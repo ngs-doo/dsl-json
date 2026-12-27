@@ -95,10 +95,10 @@ class GeneratorTypesSpec extends Specification {
       src must contain("var d: scala.BigDecimal = null")
       src must contain("var bi: scala.BigInt = null")
       src must contain("var u: java.util.UUID = null")
-      src must contain("if (reader.wasNull()) null else scala.BigDecimal(NumberConverter.deserializeDecimal(reader))")
-      src must contain("if (reader.wasNull()) null else scala.BigInt(NumberConverter.deserializeBigInteger(reader))")
-      src must contain("if (instance.d == null) writer.writeNull() else NumberConverter.serializeNullable(instance.d.bigDecimal, writer)")
-      src must contain("if (instance.bi == null) writer.writeNull() else NumberConverter.serialize(instance.bi.bigInteger, writer)")
+      src must contain("if (reader.wasNull()) null else scala.BigDecimal(com.dslplatform.json.NumberConverter.deserializeDecimal(reader))")
+      src must contain("if (reader.wasNull()) null else scala.BigInt(com.dslplatform.json.NumberConverter.deserializeBigInteger(reader))")
+      src must contain("if (instance.d == null) writer.writeNull() else com.dslplatform.json.NumberConverter.serializeNullable(instance.d.bigDecimal, writer)")
+      src must contain("if (instance.bi == null) writer.writeNull() else com.dslplatform.json.NumberConverter.serialize(instance.bi.bigInteger, writer)")
     }
 
     "inlines UUID and resolves arrays as delegates (pass-through by default)" >> {
@@ -108,7 +108,7 @@ class GeneratorTypesSpec extends Specification {
       src must contain("if (reader.wasNull()) null else com.dslplatform.json.UUIDConverter.deserialize(reader)")
       src must contain("com.dslplatform.json.UUIDConverter.WRITER.write(writer, instance.u)")
       val arr = build(classOf[models.TExtraArrays])
-      arr must contain("delegateReader0: ReadObject[Array[Int]]")
+      arr must contain("delegateReader0: com.dslplatform.json.JsonReader.ReadObject[Array[Int]]")
       arr must contain("classOf[Array[Int]]")
       arr must contain("classOf[Array[Boolean]]")
       arr must contain("var ai: Array[Int] = null")
@@ -162,20 +162,20 @@ class GeneratorTypesSpec extends Specification {
 
     "coerces JSON null to the defaults on read" >> {
       val src = build(classOf[models.TNullableCoercion])
-      src must contain("if (reader.wasNull()) \"\" else StringConverter.deserializeNullable(reader)")
-      src must contain("if (reader.wasNull()) com.dslplatform.json.BigDecimalZero else scala.BigDecimal(NumberConverter.deserializeDecimal(reader))")
-      src must contain("if (reader.wasNull()) com.dslplatform.json.BigIntZero else scala.BigInt(NumberConverter.deserializeBigInteger(reader))")
+      src must contain("if (reader.wasNull()) \"\" else com.dslplatform.json.StringConverter.deserializeNullable(reader)")
+      src must contain("if (reader.wasNull()) com.dslplatform.json.BigDecimalZero else scala.BigDecimal(com.dslplatform.json.NumberConverter.deserializeDecimal(reader))")
+      src must contain("if (reader.wasNull()) com.dslplatform.json.BigIntZero else scala.BigInt(com.dslplatform.json.NumberConverter.deserializeBigInteger(reader))")
       src must contain("if (reader.wasNull()) com.dslplatform.json.UUIDConverter.MIN_UUID else com.dslplatform.json.UUIDConverter.deserialize(reader)")
       src must contain("if (reader.wasNull()) Array.empty[Int] else delegateReader")
       // unset fields read through without coercion
-      src must contain("n = StringConverter.deserializeNullable(reader)")
+      src must contain("n = com.dslplatform.json.StringConverter.deserializeNullable(reader)")
     }
 
     "coerces null values to the defaults on write" >> {
       val src = build(classOf[models.TNullableCoercion])
-      src must contain("if (instance.s == null) StringConverter.serialize(\"\", writer) else StringConverter.serializeNullable(instance.s, writer)")
-      src must contain("if (instance.d == null) NumberConverter.serialize(java.math.BigDecimal.ZERO, writer) else NumberConverter.serializeNullable(instance.d.bigDecimal, writer)")
-      src must contain("if (instance.bi == null) NumberConverter.serialize(java.math.BigInteger.ZERO, writer) else NumberConverter.serialize(instance.bi.bigInteger, writer)")
+      src must contain("if (instance.s == null) com.dslplatform.json.StringConverter.serialize(\"\", writer) else com.dslplatform.json.StringConverter.serializeNullable(instance.s, writer)")
+      src must contain("if (instance.d == null) com.dslplatform.json.NumberConverter.serialize(java.math.BigDecimal.ZERO, writer) else com.dslplatform.json.NumberConverter.serializeNullable(instance.d.bigDecimal, writer)")
+      src must contain("if (instance.bi == null) com.dslplatform.json.NumberConverter.serialize(java.math.BigInteger.ZERO, writer) else com.dslplatform.json.NumberConverter.serialize(instance.bi.bigInteger, writer)")
       src must contain("if (instance.u == null) com.dslplatform.json.UUIDConverter.WRITER.write(writer, com.dslplatform.json.UUIDConverter.MIN_UUID) else com.dslplatform.json.UUIDConverter.WRITER.write(writer, instance.u)")
       src must contain("if (instance.ai == null) delegateWriter0.write(writer, Array.empty[Int]) else delegateWriter0.write(writer, instance.ai)")
       // unset fields write without coercion
@@ -185,8 +185,8 @@ class GeneratorTypesSpec extends Specification {
     "coerces in array format too" >> {
       val shape = shapeOfChecked(classOf[models.TNullableCoercion])
       val src = ScalaCodeGenerator.build(shape.copy(formats = Seq("ARRAY")), "_X_DslJsonConverter")
-      src must contain("if (instance.s == null) StringConverter.serialize(\"\", writer) else")
-      src must contain("if (reader.wasNull()) \"\" else StringConverter.deserializeNullable(reader)")
+      src must contain("if (instance.s == null) com.dslplatform.json.StringConverter.serialize(\"\", writer) else")
+      src must contain("if (reader.wasNull()) \"\" else com.dslplatform.json.StringConverter.deserializeNullable(reader)")
     }
   }
 
@@ -195,7 +195,7 @@ class GeneratorTypesSpec extends Specification {
       val shape = ModelShape.extract(mirror, classOf[models.TDelegateType], Some(probe)).getOrElse(sys.error("expected a shape"))
       shape.fields.head.kind must_=== FieldKind.Delegate("java.time.LocalDate")
       val src = ScalaCodeGenerator.build(shape, "_X_DslJsonConverter")
-      src must contain("""val delegateReader0: ReadObject[java.time.LocalDate] = json.tryFindReader(classOf[java.time.LocalDate])""")
+      src must contain("""val delegateReader0: com.dslplatform.json.JsonReader.ReadObject[java.time.LocalDate] = json.tryFindReader(classOf[java.time.LocalDate])""")
       src must contain("var when: java.time.LocalDate = null")
     }
 
@@ -216,9 +216,13 @@ class GeneratorTypesSpec extends Specification {
   "strict null rejection for unset fields" >> {
     "emits read and write guards for reference fields" >> {
       val src = build(classOf[models.TBareStrict])
-      src must contain("""if (reader.wasNull()) throw reader.newParseErrorWith("Null value found for non-null attribute", "s"); s = StringConverter.deserializeNullable(reader)""")
-      src must contain("""if (instance.s == null) throw new ConfigurationException("Property 's' is not allowed to be null"); StringConverter.serializeNullable(instance.s, writer)""")
-      src must contain("import com.dslplatform.json.{BoolConverter, Configuration, ConfigurationException,")
+      src must contain("""if (reader.wasNull()) throw reader.newParseErrorWith("Null value found for non-null attribute", "s"); s = com.dslplatform.json.StringConverter.deserializeNullable(reader)""")
+      src must contain("""if (instance.s == null) throw new com.dslplatform.json.ConfigurationException("Property 's' is not allowed to be null"); com.dslplatform.json.StringConverter.serializeNullable(instance.s, writer)""")
+      // no imports at all — the library types are written out in full, so there is no import
+      // list for -Ywarn-unused/-Xfatal-warnings to trip over; and no Boolean field here
+      src must not contain "import "
+      src must not contain "BoolConverter"
+      src must not contain "NumberConverter"
       // nested class and collection fields guard the same way
       src must contain("""if (reader.wasNull()) throw reader.newParseErrorWith("Null value found for non-null attribute", "n"); n = delegateReader""")
       src must contain("""if (reader.wasNull()) throw reader.newParseErrorWith("Null value found for non-null attribute", "l"); l = delegateReader""")
@@ -226,7 +230,7 @@ class GeneratorTypesSpec extends Specification {
 
     "primitives get the read guard but no write guard" >> {
       val src = build(classOf[models.TExtraScalars])
-      src must contain("""if (reader.wasNull()) throw reader.newParseErrorWith("Null value found for non-null attribute", "f"); f = NumberConverter.deserializeFloat(reader)""")
+      src must contain("""if (reader.wasNull()) throw reader.newParseErrorWith("Null value found for non-null attribute", "f"); f = com.dslplatform.json.NumberConverter.deserializeFloat(reader)""")
       src must not contain "ConfigurationException"
     }
 
@@ -252,7 +256,7 @@ class GeneratorTypesSpec extends Specification {
       val src = build(classOf[models.TCents.type])
       // type positions carry the singleton type — its runtime class is the module class
       src must contain(s"classOf[$pkg.TCents.type]")
-      src must contain(s"extends ReadObject[$pkg.TCents.type]")
+      src must contain(s"extends com.dslplatform.json.JsonReader.ReadObject[$pkg.TCents.type]")
       src must contain(s"instance: $pkg.TCents.type")
       // construction is the object reference — `new` would break compilation and MODULE$ identity
       src must contain(s"    $pkg.TCents\n")

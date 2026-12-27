@@ -859,7 +859,7 @@ class GeneratorE2ESpec extends Specification {
       json.tryFindReader(classOf[models.TMutualB]).getClass.getSimpleName must_=== "TMutualBReader"
       // the emitted reader resolves the recursive delegate lazily, not at configure time
       val src = generatedSource("_TRecursiveNode_DslJsonConverter.scala")
-      src must contain("private lazy val delegateReader0: ReadObject[Option[com.dslplatform.json.codegen.models.TRecursiveNode]]")
+      src must contain("private lazy val delegateReader0: com.dslplatform.json.JsonReader.ReadObject[Option[com.dslplatform.json.codegen.models.TRecursiveNode]]")
       val configure = src.substring(src.indexOf("override def configure"), src.indexOf("class TRecursiveNodeReader"))
       configure must not contain "tryFindReader"
 
@@ -898,7 +898,7 @@ class GeneratorE2ESpec extends Specification {
       prBack.next.next must beNull
       // both formats: the nested FormatConverter classes carry the lazy delegate as well
       val dualSrc = generatedSource("_TRecursiveDual_DslJsonConverter.scala")
-      dualSrc must contain("private lazy val delegateReader0: ReadObject[Option[com.dslplatform.json.codegen.models.TRecursiveDual]]")
+      dualSrc must contain("private lazy val delegateReader0: com.dslplatform.json.JsonReader.ReadObject[Option[com.dslplatform.json.codegen.models.TRecursiveDual]]")
       val dualNode = new models.TRecursiveDual(1, Some(new models.TRecursiveDual(2, None)))
       val osDual = new java.io.ByteArrayOutputStream()
       json.serialize(dualNode, osDual)

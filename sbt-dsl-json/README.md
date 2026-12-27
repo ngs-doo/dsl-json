@@ -63,6 +63,29 @@ dslJsonAnnotationUsage := AnnotationUsage.NonJavaOrScala   // Implicit, but a ja
 `ServiceLoader` order (last write wins) — a hand-written `Configuration` and a generated one for
 the same class have no defined order.
 
+Opting classes out (optional) — listed FQCNs are filtered out before extraction, so even the
+shapes that fail generation with a hard error (an unreachable `@JsonCreator` member, invalid
+converter usage) stay out of the build and the runtime analyzers keep serving them. Names may
+use `.` or `$` for nesting, and an ignored class is also excluded from implicit discovery:
+```scala
+dslJsonIgnoreClasses := Seq("com.example.LegacyModel", "com.example.Other$Inner")
+```
+
+Scanning other modules' classes (optional) — `dslJsonGenerate` is per project and scans that
+project's own compile classes, so a model compiled in a sibling module is invisible to it —
+unless the referencing project pulls it in through implicit discovery, which emits a converter
+for a referenced type into the referencing project's output. Point the generator at more class
+directories when the models should be generated deliberately:
+```scala
+dslJsonScanDirectories += (models / Compile / classDirectory).value
+```
+The converters are emitted into this project's output, so the scanned types have to be on its
+compile classpath — otherwise the generated sources do not compile. Generating in the module
+that owns the models is usually the better wiring: scanning the same classes from two projects
+emits two `Configuration`s for one type and `ServiceLoader` order decides which one wins.
+`dslJsonIgnoreClasses` is the escape hatch when a type must be generated exactly once. A scanned
+directory is part of the fingerprint, so recompiling it regenerates its consumers.
+
 Service registration (optional) — generated converters are found through dsl-json's naming
 convention (`<package>._<Class>_DslJsonConverter`), applied on first lookup; that needs no build
 wiring beyond the source directory above. `dslJsonServices := true` additionally writes
@@ -84,9 +107,40 @@ Generation reflects over compiled classes, so it runs in two phases: models are 
 first, generated converter sources are written to `target/dsl-json-generated` (the
 `dslJsonGeneratedDirectory` setting — added to the source directories by the build line
 above) and compiled by the following `compile`. Run `dslJsonGenerate` again after changing
-annotated classes. The task clears `dslJsonGeneratedDirectory` before generating —
-sources from an earlier run (a model removed or no longer supported since) would
-otherwise fail the phase-1 compile and block regeneration itself.
+annotated classes.
+
+The task is incremental. Every run records a fingerprint of what generation depends on — the
+model sources, the generation settings and the classpath — in
+`target/dsl-json-generated/.dsl-json-inputs`, next to the converters it produced:
+
+* **nothing changed** — the generator is not started at all and the output is left untouched,
+  so the `compile` that follows has nothing to rebuild
+* **something changed** — the output directory is cleared and the sources regenerated. A
+  converter left over from a model that was removed or is no longer supported would otherwise
+  fail the phase-1 compile and block regeneration itself, which is why the clear happens
+  first. The previous sources are copied aside before that, and any converter whose new output
+  is byte-identical goes back with its old timestamp — so the `compile` that follows rebuilds
+  only the converters that actually changed, not all of them
+* **a dependency swap alone** (a new dsl-json-scala, a changed sibling module) needs no clear —
+  the existing converters still compile — but it does regenerate, because the generator
+  resolves delegates through that classpath
+
+A fingerprint covers the model sources and the settings; it does not see a class file edited
+by hand. `sbt clean` regenerates everything.
+
+Catching a build that never generated (`dslJsonCheck`) — a plain `compile` cannot depend on
+generation, because the generator reflects over compiled classes and the dependency would
+cycle. Nor can a plugin warn from a pre-compile hook: sbt drops plugin-provided additions to
+`sourceGenerators` and `unmanagedSourceDirectories` (verified; `scalacOptions` additions
+survive, these do not), and `Compile / compile` itself is too internal to override. So an
+annotated project whose converters were never generated compiles fine and silently runs on
+runtime reflection. `dslJsonCheck` is what makes that visible — run it from CI, or beside
+`dslJsonGenerate`:
+```
+sbt dslJsonCheck
+```
+It reports `never generated`, `stale`, `incomplete` or `up to date`, comparing the recorded
+fingerprint with the current sources and settings.
 
 A real-build end-to-end check lives in `e2e-sample/` — run it with `SBT=/path/to/sbt
 ./run-e2e.sh` (publishes the library and the plugin locally, then generates, compiles and

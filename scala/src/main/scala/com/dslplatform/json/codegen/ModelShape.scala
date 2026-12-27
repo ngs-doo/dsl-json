@@ -117,22 +117,23 @@ case class InlineSpec(
 )
 
 /**
- * The inline performance table — the only place codegen names types; mirrors the Java
- * processor's InlinedConverters (a performance shortcut, not a support list — unlisted
- * types fall through to Delegate and resolve through the DslJson instance).
+ * The inline performance table — the only place codegen pairs a type with the converter that
+ * handles it; mirrors the Java processor's InlinedConverters (a performance shortcut, not a
+ * support list — unlisted types fall through to Delegate and resolve through the DslJson
+ * instance).
  */
 private[codegen] object InlineTable {
   private val byName: Map[String, InlineSpec] = Map(
-    "scala.Int" -> InlineSpec("Int", "0", "NumberConverter.deserializeInt(reader)", "NumberConverter.serialize(%s, writer)", primitive = true),
-    "scala.Long" -> InlineSpec("Long", "0L", "NumberConverter.deserializeLong(reader)", "NumberConverter.serialize(%s, writer)", primitive = true),
-    "scala.Double" -> InlineSpec("Double", "0.0", "NumberConverter.deserializeDouble(reader)", "NumberConverter.serialize(%s, writer)", primitive = true),
-    "scala.Float" -> InlineSpec("Float", "0.0f", "NumberConverter.deserializeFloat(reader)", "NumberConverter.serialize(%s, writer)", primitive = true),
-    "scala.Short" -> InlineSpec("Short", "0", "NumberConverter.deserializeShort(reader)", "NumberConverter.SHORT_WRITER.write(writer, %s)", primitive = true),
-    "scala.Byte" -> InlineSpec("Byte", "0", "NumberConverter.deserializeInt(reader).toByte", "NumberConverter.serialize(%s.toLong, writer)", primitive = true),
-    "scala.Boolean" -> InlineSpec("Boolean", "false", "BoolConverter.deserialize(reader)", "BoolConverter.serialize(%s, writer)", primitive = true),
-    "java.lang.String" -> InlineSpec("String", "null", "StringConverter.deserializeNullable(reader)", "StringConverter.serializeNullable(%s, writer)", primitive = false, nullDefault = Some("\"\""), defaultWrite = Some("StringConverter.serialize(\"\", writer)")),
-    "scala.math.BigDecimal" -> InlineSpec("scala.BigDecimal", "null", "scala.BigDecimal(NumberConverter.deserializeDecimal(reader))", "NumberConverter.serializeNullable(%s.bigDecimal, writer)", primitive = false, nullDefault = Some("com.dslplatform.json.BigDecimalZero"), defaultWrite = Some("NumberConverter.serialize(java.math.BigDecimal.ZERO, writer)"), nullCoalesce = true, writeGuard = true),
-    "scala.math.BigInt" -> InlineSpec("scala.BigInt", "null", "scala.BigInt(NumberConverter.deserializeBigInteger(reader))", "NumberConverter.serialize(%s.bigInteger, writer)", primitive = false, nullDefault = Some("com.dslplatform.json.BigIntZero"), defaultWrite = Some("NumberConverter.serialize(java.math.BigInteger.ZERO, writer)"), nullCoalesce = true, writeGuard = true),
+    "scala.Int" -> InlineSpec("Int", "0", "com.dslplatform.json.NumberConverter.deserializeInt(reader)", "com.dslplatform.json.NumberConverter.serialize(%s, writer)", primitive = true),
+    "scala.Long" -> InlineSpec("Long", "0L", "com.dslplatform.json.NumberConverter.deserializeLong(reader)", "com.dslplatform.json.NumberConverter.serialize(%s, writer)", primitive = true),
+    "scala.Double" -> InlineSpec("Double", "0.0", "com.dslplatform.json.NumberConverter.deserializeDouble(reader)", "com.dslplatform.json.NumberConverter.serialize(%s, writer)", primitive = true),
+    "scala.Float" -> InlineSpec("Float", "0.0f", "com.dslplatform.json.NumberConverter.deserializeFloat(reader)", "com.dslplatform.json.NumberConverter.serialize(%s, writer)", primitive = true),
+    "scala.Short" -> InlineSpec("Short", "0", "com.dslplatform.json.NumberConverter.deserializeShort(reader)", "com.dslplatform.json.NumberConverter.SHORT_WRITER.write(writer, %s)", primitive = true),
+    "scala.Byte" -> InlineSpec("Byte", "0", "com.dslplatform.json.NumberConverter.deserializeInt(reader).toByte", "com.dslplatform.json.NumberConverter.serialize(%s.toLong, writer)", primitive = true),
+    "scala.Boolean" -> InlineSpec("Boolean", "false", "com.dslplatform.json.BoolConverter.deserialize(reader)", "com.dslplatform.json.BoolConverter.serialize(%s, writer)", primitive = true),
+    "java.lang.String" -> InlineSpec("String", "null", "com.dslplatform.json.StringConverter.deserializeNullable(reader)", "com.dslplatform.json.StringConverter.serializeNullable(%s, writer)", primitive = false, nullDefault = Some("\"\""), defaultWrite = Some("com.dslplatform.json.StringConverter.serialize(\"\", writer)")),
+    "scala.math.BigDecimal" -> InlineSpec("scala.BigDecimal", "null", "scala.BigDecimal(com.dslplatform.json.NumberConverter.deserializeDecimal(reader))", "com.dslplatform.json.NumberConverter.serializeNullable(%s.bigDecimal, writer)", primitive = false, nullDefault = Some("com.dslplatform.json.BigDecimalZero"), defaultWrite = Some("com.dslplatform.json.NumberConverter.serialize(java.math.BigDecimal.ZERO, writer)"), nullCoalesce = true, writeGuard = true),
+    "scala.math.BigInt" -> InlineSpec("scala.BigInt", "null", "scala.BigInt(com.dslplatform.json.NumberConverter.deserializeBigInteger(reader))", "com.dslplatform.json.NumberConverter.serialize(%s.bigInteger, writer)", primitive = false, nullDefault = Some("com.dslplatform.json.BigIntZero"), defaultWrite = Some("com.dslplatform.json.NumberConverter.serialize(java.math.BigInteger.ZERO, writer)"), nullCoalesce = true, writeGuard = true),
     "java.util.UUID" -> InlineSpec("java.util.UUID", "null", "com.dslplatform.json.UUIDConverter.deserialize(reader)", "com.dslplatform.json.UUIDConverter.WRITER.write(writer, %s)", primitive = false, nullDefault = Some("com.dslplatform.json.UUIDConverter.MIN_UUID"), defaultWrite = Some("com.dslplatform.json.UUIDConverter.WRITER.write(writer, com.dslplatform.json.UUIDConverter.MIN_UUID)"), nullCoalesce = true)
   )
 

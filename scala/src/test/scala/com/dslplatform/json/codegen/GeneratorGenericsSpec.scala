@@ -91,7 +91,7 @@ class GeneratorGenericsSpec extends Specification {
       val src = build(classOf[models.TGenArray[_]])
       // the array delegate resolves per manifest through the runtime array factory —
       // ArrayAnalyzer consumes both the Class and GenericArrayType manifest forms
-      src must contain("json.tryFindReader(Generics.makeArrayType(actualTypes(0)))")
+      src must contain("json.tryFindReader(com.dslplatform.json.runtime.Generics.makeArrayType(actualTypes(0)))")
       // existential rendering: Array[Any] would erase to Object[] and a primitive array
       // element (int[]) fails that checkcast, Array[_] erases to Object
       src must contain("ReadObject[Array[_]]")
@@ -129,9 +129,9 @@ class GeneratorGenericsSpec extends Specification {
     "emits a ConverterFactory registered for both directions" >> {
       val src = build(classOf[models.TGenBox[_]])
       src must contain("val factory = new ConverterFactory")
-      src must contain("json.registerReaderFactory(factory.asInstanceOf[DslJson.ConverterFactory[JsonReader.ReadObject[_]]])")
-      src must contain("json.registerWriterFactory(factory.asInstanceOf[DslJson.ConverterFactory[JsonWriter.WriteObject[_]]])")
-      src must contain("extends DslJson.ConverterFactory[java.lang.Object]")
+      src must contain("json.registerReaderFactory(factory.asInstanceOf[com.dslplatform.json.DslJson.ConverterFactory[com.dslplatform.json.JsonReader.ReadObject[_]]])")
+      src must contain("json.registerWriterFactory(factory.asInstanceOf[com.dslplatform.json.DslJson.ConverterFactory[com.dslplatform.json.JsonWriter.WriteObject[_]]])")
+      src must contain("extends com.dslplatform.json.DslJson.ConverterFactory[java.lang.Object]")
       // no direct registrations — the factory serves both directions per manifest
       src must not contain("json.registerReader(")
       src must not contain("json.registerWriter(")
@@ -145,7 +145,7 @@ class GeneratorGenericsSpec extends Specification {
       src must contain("Array[java.lang.reflect.Type](classOf[Object])")
       src must contain("json.tryFindReader(classOf[Object]) != null && json.tryFindWriter(classOf[Object]) != null")
       // unresolved delegates fail construction, and the factory turns that into null
-      src must contain("catch { case _: ConfigurationException => null }")
+      src must contain("catch { case _: com.dslplatform.json.ConfigurationException => null }")
     }
 
     "fills one Object argument per type parameter on the raw path" >> {
@@ -155,8 +155,8 @@ class GeneratorGenericsSpec extends Specification {
 
     "types the converter existentially and resolves bare-T delegates from actualTypes" >> {
       val src = build(classOf[models.TGenBox[_]])
-      src must contain(s"extends FormatConverter[$pkg.TGenBox[_]]")
-      src must contain("private val delegateReader0: ReadObject[Any] = ")
+      src must contain(s"extends com.dslplatform.json.runtime.FormatConverter[$pkg.TGenBox[_]]")
+      src must contain("private val delegateReader0: com.dslplatform.json.JsonReader.ReadObject[Any] = ")
       src must contain("json.tryFindReader(actualTypes(0))")
       src must contain("var value: Any = null")
       src must contain(s"new $pkg.TGenBox[Any](value)")
@@ -195,7 +195,7 @@ class GeneratorGenericsSpec extends Specification {
     "emits generic plain classes with Any instantiation and casted setter assignments" >> {
       val src = build(classOf[models.TGenPlain[_]])
       src must contain(s"val inst = new $pkg.TGenPlain[Any]()")
-      src must contain(s"extends FormatConverter[$pkg.TGenPlain[_]]")
+      src must contain(s"extends com.dslplatform.json.runtime.FormatConverter[$pkg.TGenPlain[_]]")
       // bare type param: the delegate reads as Any — no cast
       src must contain("inst.v = delegateReader0.read(reader)")
       // container of T: the existential read is cast to the Any-substituted setter type
@@ -212,7 +212,7 @@ class GeneratorGenericsSpec extends Specification {
     "resolves nested TypeParam delegates through the participant factory" >> {
       val src = build(classOf[models.TGenHolder[_]])
       src must contain(s"makeParameterizedType(classOf[$pkg.TGenBox[_]], actualTypes(0))")
-      src must contain(s"private val delegateReader0: ReadObject[$pkg.TGenBox[_]] = ")
+      src must contain(s"private val delegateReader0: com.dslplatform.json.JsonReader.ReadObject[$pkg.TGenBox[_]] = ")
       src must contain(s"var inner: $pkg.TGenBox[_] = null")
       src must contain(s"inner.asInstanceOf[$pkg.TGenBox[Any]]")
     }
@@ -229,21 +229,24 @@ class GeneratorGenericsSpec extends Specification {
 
     "serves ARRAY-only generics with the array converter directly" >> {
       val src = build(classOf[models.TGenArr[_]])
-      src must contain(s"private class TArrayFormatConverter(json: DslJson[_], actualTypes: Array[java.lang.reflect.Type]) extends FormatConverter[$pkg.TGenArr[_]]")
+      src must contain(s"private class TArrayFormatConverter(json: com.dslplatform.json.DslJson[_], actualTypes: Array[java.lang.reflect.Type]) extends com.dslplatform.json.runtime.FormatConverter[$pkg.TGenArr[_]]")
       src must contain("new TArrayFormatConverter(json, actualTypes)")
       // no dispatch — the array converter serves the lookup as-is (no FormatDescription,
       // mirroring the non-generic ARRAY path)
       src must not contain("FormatDescription")
       // per-manifest delegate resolution is shared with the object converter
-      src must contain("private val delegateReader0: ReadObject[")
-      src must contain("json.tryFindReader(Generics.makeParameterizedType(classOf[scala.collection.immutable.List[_]], actualTypes(0)))")
+      src must contain("private val delegateReader0: com.dslplatform.json.JsonReader.ReadObject[")
+      src must contain("json.tryFindReader(com.dslplatform.json.runtime.Generics.makeParameterizedType(classOf[scala.collection.immutable.List[_]], actualTypes(0)))")
     }
 
     "serves dual generics with a per-manifest FormatDescription" >> {
       val src = build(classOf[models.TGenDual[_]])
-      src must contain("import com.dslplatform.json.runtime.{FormatConverter, FormatDescription, Generics}")
-      src must contain(s"private class TArrayFormatConverter(json: DslJson[_], actualTypes: Array[java.lang.reflect.Type]) extends FormatConverter[$pkg.TGenDual[_]]")
-      src must contain("""new FormatDescription(manifest, new TObjectFormatConverter(json, actualTypes), new TArrayFormatConverter(json, actualTypes), true, "TGenDual", json)""")
+      // no parameterized delegate in this shape, so Generics is not imported
+      // no imports at all — the library types are written out in full
+      src must not contain "import "
+      src must not contain "Generics"
+      src must contain(s"private class TArrayFormatConverter(json: com.dslplatform.json.DslJson[_], actualTypes: Array[java.lang.reflect.Type]) extends com.dslplatform.json.runtime.FormatConverter[$pkg.TGenDual[_]]")
+      src must contain("""new com.dslplatform.json.runtime.FormatDescription(manifest, new TObjectFormatConverter(json, actualTypes), new TArrayFormatConverter(json, actualTypes), true, "TGenDual", json)""")
       // the positional body stays name-free; writes go to the primary format
       src must contain("Expecting ',' for other object elements")
     }
@@ -252,10 +255,10 @@ class GeneratorGenericsSpec extends Specification {
       val src = ScalaCodeGenerator.build(shapeOfChecked(classOf[models.TGenImpl[_]]), "_X_DslJsonConverter", mixinParticipant = true)
       // the wiring factory builds the converter with Object-filled actual types — the
       // raw-path semantics of a raw-class lookup, gated on an Object converter
-      src must contain(s"def mixinObjectFormat(json: DslJson[_]): FormatConverter[$pkg.TGenImpl[_]]")
+      src must contain(s"def mixinObjectFormat(json: com.dslplatform.json.DslJson[_]): com.dslplatform.json.runtime.FormatConverter[$pkg.TGenImpl[_]]")
       src must contain("if (json.tryFindReader(classOf[Object]) != null && json.tryFindWriter(classOf[Object]) != null) {")
       src must contain("try new TObjectFormatConverter(json, Array[java.lang.reflect.Type](classOf[Object]))")
-      src must contain("catch { case _: ConfigurationException => null }")
+      src must contain("catch { case _: com.dslplatform.json.ConfigurationException => null }")
       // TGenImpl is OBJECT-only — no array factory
       src must not contain("def mixinArrayFormat")
       // non-participant emission carries no wiring factories

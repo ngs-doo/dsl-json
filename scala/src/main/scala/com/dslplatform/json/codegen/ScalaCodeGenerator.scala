@@ -65,26 +65,16 @@ object ScalaCodeGenerator {
     val writeOnly = mixin.deserializeAs.isDefined || mixin.typeSignature.contains("EXCLUDE")
     val sb = new StringBuilder
     if (packageName.nonEmpty) sb.append(s"package $packageName\n\n")
-    if (writeOnly) {
-      sb.append("import com.dslplatform.json.runtime.{FormatDescription, MixinWriter}\n")
-      sb.append("import com.dslplatform.json.JsonReader.ReadObject\n")
-      if (mixin.deserializeAs.isEmpty) sb.append("import com.dslplatform.json.{ConfigurationException, Configuration, DslJson, JsonReader}\n\n")
-      else sb.append("import com.dslplatform.json.{Configuration, DslJson}\n\n")
-    } else {
-      sb.append("import com.dslplatform.json.runtime.{FormatDescription, MixinDescription}\n")
-      sb.append("import com.dslplatform.json.JsonReader.ReadObject\n")
-      sb.append("import com.dslplatform.json.{Configuration, DslJson, JsonReader}\n\n")
-    }
-    sb.append(s"class $converterName extends Configuration {\n")
+    sb.append(s"class $converterName extends com.dslplatform.json.Configuration {\n")
     if (!writeOnly) {
-      sb.append(s"  class StrictReader(private val description: MixinDescription[$fq]) extends ReadObject[$fq] {\n")
-      sb.append(s"    override def read(reader: JsonReader[_]): $fq = {\n")
+      sb.append(s"  class StrictReader(private val description: com.dslplatform.json.runtime.MixinDescription[$fq]) extends com.dslplatform.json.JsonReader.ReadObject[$fq] {\n")
+      sb.append(s"    override def read(reader: com.dslplatform.json.JsonReader[_]): $fq = {\n")
       sb.append("      if (reader.wasNull()) throw reader.newParseError(\"Expecting '{' for object start\")\n")
       sb.append(s"      description.read(reader)\n")
       sb.append(s"    }\n")
       sb.append(s"  }\n\n")
     }
-    sb.append("  override def configure(json: DslJson[_]): Unit = {\n")
+    sb.append("  override def configure(json: com.dslplatform.json.DslJson[_]): Unit = {\n")
     // a generic class needs its existential class token — bare classOf of a generic class
     // does not compile
     def classOfExpr(name: String): String =
@@ -114,31 +104,31 @@ object ScalaCodeGenerator {
       // the module wire name drops the trailing '$' of the module binary name
       val implWireName = if (impl.isModule) valueRef(impl) else impl.binaryName
       val typeName = if (mixin.nameAliases) impl.deserializeName.getOrElse(implWireName) else implWireName
-      s"""      if (${cond.mkString(" && ")}) Some(new FormatDescription(classOf[$implFq$implTargs], $objArg, $arrArg, $ofArg, ${strLit(typeName)}, json).asInstanceOf[FormatDescription[$fq]]) else None"""
+      s"""      if (${cond.mkString(" && ")}) Some(new com.dslplatform.json.runtime.FormatDescription(classOf[$implFq$implTargs], $objArg, $arrArg, $ofArg, ${strLit(typeName)}, json).asInstanceOf[com.dslplatform.json.runtime.FormatDescription[$fq]]) else None"""
     }
-    sb.append(s"    val descs = List[Option[FormatDescription[$fq]]](\n")
+    sb.append(s"    val descs = List[Option[com.dslplatform.json.runtime.FormatDescription[$fq]]](\n")
     sb.append(parts.mkString(",\n"))
     sb.append("\n    ).flatten\n")
     if (writeOnly) {
       sb.append("    if (descs.nonEmpty) {\n")
-      sb.append(s"      val writer = new MixinWriter(classOf[$fq], json, descs.toArray)\n")
+      sb.append(s"      val writer = new com.dslplatform.json.runtime.MixinWriter(classOf[$fq], json, descs.toArray)\n")
       sb.append(s"      json.registerWriter(classOf[$fq], writer)\n")
       sb.append("    }\n")
       mixin.deserializeAs match {
         case Some(target) =>
           // the reader is resolved through the registry so any target format (including dual)
           // aliases correctly; null means its own converter was gated off
-          sb.append(s"    val targetReader = json.tryFindReader(${classOfExpr(target)}).asInstanceOf[ReadObject[$fq]]\n")
+          sb.append(s"    val targetReader = json.tryFindReader(${classOfExpr(target)}).asInstanceOf[com.dslplatform.json.JsonReader.ReadObject[$fq]]\n")
           sb.append(s"    if (targetReader != null) json.registerReader(classOf[$fq], targetReader)\n")
         case None =>
-          sb.append(s"    json.registerReader(classOf[$fq], new ReadObject[$fq] {\n")
-          sb.append(s"""      override def read(reader: JsonReader[_]): $fq = throw new ConfigurationException("Unable to find reader for $fq: write-only mixin (typeSignature = EXCLUDE without deserializeAs); add deserializeAs to enable deserialization")\n""")
+          sb.append(s"    json.registerReader(classOf[$fq], new com.dslplatform.json.JsonReader.ReadObject[$fq] {\n")
+          sb.append(s"""      override def read(reader: com.dslplatform.json.JsonReader[_]): $fq = throw new com.dslplatform.json.ConfigurationException("Unable to find reader for $fq: write-only mixin (typeSignature = EXCLUDE without deserializeAs); add deserializeAs to enable deserialization")\n""")
           sb.append("    })\n")
       }
     } else {
       val discArg = mixin.discriminator.map(d => s"""${strLit(d)}, """).getOrElse("")
       sb.append("    if (descs.nonEmpty) {\n")
-      sb.append(s"      val description = new MixinDescription(classOf[$fq], json, ${discArg}descs.toArray)\n")
+      sb.append(s"      val description = new com.dslplatform.json.runtime.MixinDescription(classOf[$fq], json, ${discArg}descs.toArray)\n")
       sb.append(s"      json.registerReader(classOf[$fq], new StrictReader(description))\n")
       sb.append(s"      json.registerWriter(classOf[$fq], description)\n")
       sb.append("    }\n")
@@ -175,19 +165,6 @@ object ScalaCodeGenerator {
     val sb = new StringBuilder
     // a default-package model has no package clause to emit (the mixin path guards the same case)
     if (shape.packageName.nonEmpty) sb.append(s"package ${shape.packageName}\n\n")
-    // generic factories need it too: an unresolvable delegate fails converter construction
-    val needsConfigurationException = shape.typeParameters.nonEmpty || hasLazyDelegates(delegates) ||
-      shape.fields.exists(f => isStrict(f) && canBeNullKind(f.kind))
-    val importList =
-      if (needsConfigurationException) "BoolConverter, Configuration, ConfigurationException, DslJson, JsonReader, JsonWriter, NumberConverter, StringConverter"
-      else "BoolConverter, Configuration, DslJson, JsonReader, JsonWriter, NumberConverter, StringConverter"
-    sb.append(s"import com.dslplatform.json.{$importList}\n")
-    sb.append("import com.dslplatform.json.JsonReader.ReadObject\n")
-    sb.append("import com.dslplatform.json.JsonWriter.WriteObject\n")
-    if (dual) sb.append("import com.dslplatform.json.runtime.{FormatConverter, FormatDescription, Generics}\n")
-    else if (mixinParticipant || shape.typeParameters.nonEmpty) sb.append("import com.dslplatform.json.runtime.{FormatConverter, Generics}\n")
-    else sb.append("import com.dslplatform.json.runtime.Generics\n")
-    sb.append("\n")
 
     if (shape.typeParameters.nonEmpty) {
       emitGeneric(sb, shape, converterName, typeFq, delegates, delegateIndex, mixinParticipant)
@@ -195,15 +172,15 @@ object ScalaCodeGenerator {
     }
 
     // ---- Configuration class ----
-    sb.append(s"class $converterName extends Configuration {\n")
-    sb.append("  override def configure(json: DslJson[_]): Unit = {\n")
+    sb.append(s"class $converterName extends com.dslplatform.json.Configuration {\n")
+    sb.append("  override def configure(json: com.dslplatform.json.DslJson[_]): Unit = {\n")
     // lazy delegates are resolved by the converter classes, not here — the re-entrancy guard
     val eager = delegates.zipWithIndex.filterNot { case (k, _) => isLazyDelegate(k) }
     eager.foreach { case (k, i) =>
       val t = scalaTypeName(k)
       val expr = javaTypeExpr(k)
-      sb.append(s"    val delegateReader$i: ReadObject[$t] = ${delegateLookup(k, expr, reading = true)}.asInstanceOf[ReadObject[$t]]\n")
-      sb.append(s"    val delegateWriter$i: WriteObject[$t] = ${delegateLookup(k, expr, reading = false)}.asInstanceOf[WriteObject[$t]]\n")
+      sb.append(s"    val delegateReader$i: com.dslplatform.json.JsonReader.ReadObject[$t] = ${delegateLookup(k, expr, reading = true)}.asInstanceOf[com.dslplatform.json.JsonReader.ReadObject[$t]]\n")
+      sb.append(s"    val delegateWriter$i: com.dslplatform.json.JsonWriter.WriteObject[$t] = ${delegateLookup(k, expr, reading = false)}.asInstanceOf[com.dslplatform.json.JsonWriter.WriteObject[$t]]\n")
     }
     // a class resolving lazy delegates itself takes json as well
     val readerArgs = eager.map { case (_, i) => s"delegateReader$i" }.mkString(", ")
@@ -223,7 +200,7 @@ object ScalaCodeGenerator {
       sb.append(s"${pad}val arrayConverter = new TArrayFormatConverter(json$extra)\n")
       val objectFirst = if (shape.formats.headOption.contains("OBJECT")) "true" else "false"
       val selfAlias = shape.deserializeName.getOrElse(simple)
-      sb.append(s"""${pad}val description = new FormatDescription(classOf[$typeFq], objectConverter, arrayConverter, $objectFirst, ${strLit(selfAlias)}, json)\n""")
+      sb.append(s"""${pad}val description = new com.dslplatform.json.runtime.FormatDescription(classOf[$typeFq], objectConverter, arrayConverter, $objectFirst, ${strLit(selfAlias)}, json)\n""")
       sb.append(s"${pad}json.registerReader(classOf[$typeFq], description)\n")
       sb.append(s"${pad}json.registerWriter(classOf[$typeFq], description)\n")
       if (gate) sb.append("    }\n")
@@ -296,12 +273,12 @@ object ScalaCodeGenerator {
     val args = (eager.map { case (_, i) => s"delegateReader$i" } ++ eager.map { case (_, i) => s"delegateWriter$i" }).mkString(", ")
     val conds = eager.map { case (_, i) => s"delegateReader$i != null && delegateWriter$i != null" }
     def factory(name: String, converter: String): Unit = {
-      sb.append(s"  def $name(json: DslJson[_]): FormatConverter[$fq] = {\n")
+      sb.append(s"  def $name(json: com.dslplatform.json.DslJson[_]): com.dslplatform.json.runtime.FormatConverter[$fq] = {\n")
       eager.foreach { case (k, i) =>
         val t = scalaTypeName(k)
         val expr = javaTypeExpr(k)
-        sb.append(s"    val delegateReader$i: ReadObject[$t] = ${delegateLookup(k, expr, reading = true)}.asInstanceOf[ReadObject[$t]]\n")
-        sb.append(s"    val delegateWriter$i: WriteObject[$t] = ${delegateLookup(k, expr, reading = false)}.asInstanceOf[WriteObject[$t]]\n")
+        sb.append(s"    val delegateReader$i: com.dslplatform.json.JsonReader.ReadObject[$t] = ${delegateLookup(k, expr, reading = true)}.asInstanceOf[com.dslplatform.json.JsonReader.ReadObject[$t]]\n")
+        sb.append(s"    val delegateWriter$i: com.dslplatform.json.JsonWriter.WriteObject[$t] = ${delegateLookup(k, expr, reading = false)}.asInstanceOf[com.dslplatform.json.JsonWriter.WriteObject[$t]]\n")
       }
       if (conds.isEmpty) sb.append(s"    new $converter(json)\n")
       else sb.append(s"    if (${conds.mkString(" && ")}) new $converter(json, $args) else null\n")
@@ -322,14 +299,14 @@ object ScalaCodeGenerator {
    */
   private def emitGeneric(sb: StringBuilder, shape: CaseClassShape, converterName: String, fq: String, delegates: Seq[FieldKind], delegateIndex: Map[String, Int], mixinParticipant: Boolean): Unit = {
     val targs = shape.typeParameters.map(_ => "_").mkString(", ")
-    sb.append(s"class $converterName extends Configuration {\n")
-    sb.append("  override def configure(json: DslJson[_]): Unit = {\n")
+    sb.append(s"class $converterName extends com.dslplatform.json.Configuration {\n")
+    sb.append("  override def configure(json: com.dslplatform.json.DslJson[_]): Unit = {\n")
     sb.append("    val factory = new ConverterFactory\n")
-    sb.append("    json.registerReaderFactory(factory.asInstanceOf[DslJson.ConverterFactory[JsonReader.ReadObject[_]]])\n")
-    sb.append("    json.registerWriterFactory(factory.asInstanceOf[DslJson.ConverterFactory[JsonWriter.WriteObject[_]]])\n")
+    sb.append("    json.registerReaderFactory(factory.asInstanceOf[com.dslplatform.json.DslJson.ConverterFactory[com.dslplatform.json.JsonReader.ReadObject[_]]])\n")
+    sb.append("    json.registerWriterFactory(factory.asInstanceOf[com.dslplatform.json.DslJson.ConverterFactory[com.dslplatform.json.JsonWriter.WriteObject[_]]])\n")
     sb.append("  }\n\n")
-    sb.append("  private class ConverterFactory extends DslJson.ConverterFactory[java.lang.Object] {\n")
-    sb.append("    override def tryCreate(manifest: java.lang.reflect.Type, json: DslJson[_]): java.lang.Object = manifest match {\n")
+    sb.append("  private class ConverterFactory extends com.dslplatform.json.DslJson.ConverterFactory[java.lang.Object] {\n")
+    sb.append("    override def tryCreate(manifest: java.lang.reflect.Type, json: com.dslplatform.json.DslJson[_]): java.lang.Object = manifest match {\n")
     sb.append("      case pt: java.lang.reflect.ParameterizedType =>\n")
     sb.append(s"        if (pt.getRawType == classOf[$fq[$targs]]) createConverter(json, manifest, pt.getActualTypeArguments) else null\n")
     sb.append("      case _ =>\n")
@@ -340,7 +317,7 @@ object ScalaCodeGenerator {
     sb.append("          if (json.tryFindReader(classOf[Object]) != null && json.tryFindWriter(classOf[Object]) != null) createConverter(json, manifest, unknownArgs) else null\n")
     sb.append("        } else null\n")
     sb.append("    }\n\n")
-    sb.append("    private def createConverter(json: DslJson[_], manifest: java.lang.reflect.Type, actualTypes: Array[java.lang.reflect.Type]): java.lang.Object =\n")
+    sb.append("    private def createConverter(json: com.dslplatform.json.DslJson[_], manifest: java.lang.reflect.Type, actualTypes: Array[java.lang.reflect.Type]): java.lang.Object =\n")
     sb.append("      try\n")
     val hasArray = shape.formats.contains("ARRAY")
     val hasObject = shape.formats.isEmpty || shape.formats.contains("OBJECT")
@@ -349,7 +326,7 @@ object ScalaCodeGenerator {
       // the primary format, mirroring the non-generic dual registration
       val objectFirst = if (shape.formats.headOption.contains("OBJECT")) "true" else "false"
       val selfAlias = shape.deserializeName.getOrElse(shape.scalaName)
-      sb.append(s"""        new FormatDescription(manifest, new TObjectFormatConverter(json, actualTypes), new TArrayFormatConverter(json, actualTypes), $objectFirst, ${strLit(selfAlias)}, json)
+      sb.append(s"""        new com.dslplatform.json.runtime.FormatDescription(manifest, new TObjectFormatConverter(json, actualTypes), new TArrayFormatConverter(json, actualTypes), $objectFirst, ${strLit(selfAlias)}, json)
 """)
     } else if (hasArray) {
       // ARRAY-only: the array converter serves the lookup directly (no dispatch), like
@@ -358,7 +335,7 @@ object ScalaCodeGenerator {
     } else {
       sb.append("        new TObjectFormatConverter(json, actualTypes)\n")
     }
-    sb.append("      catch { case _: ConfigurationException => null } // delegate unresolvable — runtime reflection takes over\n")
+    sb.append("      catch { case _: com.dslplatform.json.ConfigurationException => null } // delegate unresolvable — runtime reflection takes over\n")
     sb.append("  }\n\n")
     val nested = new StringBuilder
     emitObjectFormatConverter(nested, shape, fq, delegates, delegateIndex, generic = true)
@@ -382,10 +359,10 @@ object ScalaCodeGenerator {
     val hasObject = shape.formats.isEmpty || shape.formats.contains("OBJECT")
     val hasArray = shape.formats.contains("ARRAY")
     def factory(name: String, converter: String): Unit = {
-      sb.append(s"  def $name(json: DslJson[_]): FormatConverter[$fq[$targs]] = {\n")
+      sb.append(s"  def $name(json: com.dslplatform.json.DslJson[_]): com.dslplatform.json.runtime.FormatConverter[$fq[$targs]] = {\n")
       sb.append("    if (json.tryFindReader(classOf[Object]) != null && json.tryFindWriter(classOf[Object]) != null) {\n")
       sb.append(s"      try new $converter(json, Array[java.lang.reflect.Type]($unknownArgs))\n")
-      sb.append("      catch { case _: ConfigurationException => null } // delegate unresolvable — the participant drops out\n")
+      sb.append("      catch { case _: com.dslplatform.json.ConfigurationException => null } // delegate unresolvable — the participant drops out\n")
       sb.append("    } else null\n")
       sb.append("  }\n")
     }
@@ -397,22 +374,22 @@ object ScalaCodeGenerator {
 
   private def emitObjectReader(sb: StringBuilder, shape: CaseClassShape, fq: String, simple: String, delegates: Seq[FieldKind], delegateIndex: Map[String, Int], bindable: Boolean): Unit = {
     val readerParams = readerClassParams(delegates)
-    val withBind = if (bindable) s" with JsonReader.BindObject[$fq]" else ""
-    sb.append(s"class ${simple}Reader(${if (readerParams.isEmpty) "" else readerParams}) extends ReadObject[$fq]$withBind {\n")
+    val withBind = if (bindable) s" with com.dslplatform.json.JsonReader.BindObject[$fq]" else ""
+    sb.append(s"class ${simple}Reader(${if (readerParams.isEmpty) "" else readerParams}) extends com.dslplatform.json.JsonReader.ReadObject[$fq]$withBind {\n")
     sb.append(lazyDelegateDecls(delegates, "  "))
     if (bindable) {
       // Java's FormatConverter pattern: read binds into a fresh instance, bind fills the
       // given one — the property loop is shared (objectParseBody in bind mode)
-      sb.append(s"  override def read(reader: JsonReader[_]): $fq = {\n")
+      sb.append(s"  override def read(reader: com.dslplatform.json.JsonReader[_]): $fq = {\n")
       sb.append(s"    bind(reader, new $fq())\n")
       sb.append("  }\n\n")
-      sb.append(s"  override def bind(reader: JsonReader[_], inst: $fq): $fq = {\n")
+      sb.append(s"  override def bind(reader: com.dslplatform.json.JsonReader[_], inst: $fq): $fq = {\n")
       sb.append("    if (reader.last() != '{') throw reader.newParseError(\"Expecting '{' for object start\")\n")
       sb.append("    reader.getNextToken()\n")
       objectParseBody(sb, shape, fq, delegateIndex, bindMode = true)
       sb.append("  }\n}\n\n")
     } else {
-      sb.append(s"  override def read(reader: JsonReader[_]): $fq = {\n")
+      sb.append(s"  override def read(reader: com.dslplatform.json.JsonReader[_]): $fq = {\n")
       sb.append("    if (reader.last() != '{') throw reader.newParseError(\"Expecting '{' for object start\")\n")
       sb.append("    reader.getNextToken()\n")
       objectParseBody(sb, shape, fq, delegateIndex)
@@ -649,13 +626,13 @@ object ScalaCodeGenerator {
   }
 
   private def emitObjectWriter(sb: StringBuilder, shape: CaseClassShape, fq: String, simple: String, delegates: Seq[FieldKind], delegateIndex: Map[String, Int]): Unit = {
-    val writerParams = ("json: DslJson[_]" +: writerParamList(delegates)).mkString(", ")
-    sb.append(s"class ${simple}Writer($writerParams) extends WriteObject[$fq] {\n")
+    val writerParams = ("json: com.dslplatform.json.DslJson[_]" +: writerParamList(delegates)).mkString(", ")
+    sb.append(s"class ${simple}Writer($writerParams) extends com.dslplatform.json.JsonWriter.WriteObject[$fq] {\n")
     sb.append(lazyDelegateDecls(delegates, "  "))
     val (omit, always) = policyFlags(shape)
     sb.append(s"  private val omitDefaults = $omit\n")
     sb.append(s"  private val alwaysSerialize = $always\n")
-    sb.append(s"  override def write(writer: JsonWriter, instance: $fq): Unit = {\n")
+    sb.append(s"  override def write(writer: com.dslplatform.json.JsonWriter, instance: $fq): Unit = {\n")
     sb.append("    if (instance == null) writer.writeNull()\n")
     sb.append("    else {\n")
     sb.append("      writer.writeByte('{')\n")
@@ -697,9 +674,9 @@ object ScalaCodeGenerator {
 
   private def emitArrayReader(sb: StringBuilder, shape: CaseClassShape, fq: String, simple: String, delegates: Seq[FieldKind], delegateIndex: Map[String, Int]): Unit = {
     val readerParams = readerClassParams(delegates)
-    sb.append(s"class ${simple}Reader(${if (readerParams.isEmpty) "" else readerParams}) extends ReadObject[$fq] {\n")
+    sb.append(s"class ${simple}Reader(${if (readerParams.isEmpty) "" else readerParams}) extends com.dslplatform.json.JsonReader.ReadObject[$fq] {\n")
     sb.append(lazyDelegateDecls(delegates, "  "))
-    sb.append(s"  override def read(reader: JsonReader[_]): $fq = {\n")
+    sb.append(s"  override def read(reader: com.dslplatform.json.JsonReader[_]): $fq = {\n")
     sb.append("    if (reader.last() != '[') throw reader.newParseError(\"Expecting '[' for object start\")\n")
     arrayReadBody(sb, shape, fq, delegateIndex)
     sb.append("  }\n}\n\n")
@@ -737,10 +714,10 @@ object ScalaCodeGenerator {
   }
 
   private def emitArrayWriter(sb: StringBuilder, shape: CaseClassShape, fq: String, simple: String, delegates: Seq[FieldKind], delegateIndex: Map[String, Int]): Unit = {
-    val writerParams = ("json: DslJson[_]" +: writerParamList(delegates)).mkString(", ")
-    sb.append(s"class ${simple}Writer($writerParams) extends WriteObject[$fq] {\n")
+    val writerParams = ("json: com.dslplatform.json.DslJson[_]" +: writerParamList(delegates)).mkString(", ")
+    sb.append(s"class ${simple}Writer($writerParams) extends com.dslplatform.json.JsonWriter.WriteObject[$fq] {\n")
     sb.append(lazyDelegateDecls(delegates, "  "))
-    sb.append(s"  override def write(writer: JsonWriter, instance: $fq): Unit = {\n")
+    sb.append(s"  override def write(writer: com.dslplatform.json.JsonWriter, instance: $fq): Unit = {\n")
     sb.append("    if (instance == null) writer.writeNull()\n")
     sb.append("    else {\n")
     sb.append("      writer.writeByte('[')\n")
@@ -764,10 +741,10 @@ object ScalaCodeGenerator {
   private def emitObjectFormatConverter(sb: StringBuilder, shape: CaseClassShape, fq: String, delegates: Seq[FieldKind], delegateIndex: Map[String, Int], generic: Boolean = false): Unit = {
     if (generic) {
       val targs = shape.typeParameters.map(_ => "_").mkString(", ")
-      sb.append(s"private class TObjectFormatConverter(json: DslJson[_], actualTypes: Array[java.lang.reflect.Type]) extends FormatConverter[$fq[$targs]] {\n")
+      sb.append(s"private class TObjectFormatConverter(json: com.dslplatform.json.DslJson[_], actualTypes: Array[java.lang.reflect.Type]) extends com.dslplatform.json.runtime.FormatConverter[$fq[$targs]] {\n")
       emitGenericConverterPreamble(sb, shape, fq, delegates)
     } else {
-      sb.append(s"class TObjectFormatConverter(${converterParams(delegates)}) extends FormatConverter[$fq] {\n")
+      sb.append(s"class TObjectFormatConverter(${converterParams(delegates)}) extends com.dslplatform.json.runtime.FormatConverter[$fq] {\n")
       sb.append(lazyDelegateDecls(delegates, "  "))
     }
     // generic models are referenced with existential type arguments: the converter serves
@@ -776,15 +753,15 @@ object ScalaCodeGenerator {
     val (omit, always) = policyFlags(shape)
     sb.append(s"  private val omitDefaults = $omit\n")
     sb.append(s"  private val alwaysSerialize = $always\n")
-    sb.append(s"  override def read(reader: JsonReader[_]): $modelTpe = {\n")
+    sb.append(s"  override def read(reader: com.dslplatform.json.JsonReader[_]): $modelTpe = {\n")
     sb.append("    if (reader.last() != '{') throw reader.newParseError(\"Expecting '{' for object start\")\n")
     sb.append("    reader.getNextToken()\n")
     sb.append("    readContent(reader)\n")
     sb.append("  }\n\n")
-    sb.append(s"  override def readContent(reader: JsonReader[_]): $modelTpe = {\n")
+    sb.append(s"  override def readContent(reader: com.dslplatform.json.JsonReader[_]): $modelTpe = {\n")
     objectParseBody(sb, shape, fq, delegateIndex)
     sb.append("  }\n\n")
-    sb.append(s"  override def write(writer: JsonWriter, instance: $modelTpe): Unit = {\n")
+    sb.append(s"  override def write(writer: com.dslplatform.json.JsonWriter, instance: $modelTpe): Unit = {\n")
     sb.append("    if (instance == null) writer.writeNull()\n")
     sb.append("    else {\n")
     sb.append("      writer.writeByte('{')\n")
@@ -793,13 +770,13 @@ object ScalaCodeGenerator {
     sb.append("      writer.writeByte('}')\n")
     sb.append("    }\n")
     sb.append("  }\n\n")
-    sb.append(s"  override def writeContentFull(writer: JsonWriter, instance: $modelTpe): Unit = {\n")
+    sb.append(s"  override def writeContentFull(writer: com.dslplatform.json.JsonWriter, instance: $modelTpe): Unit = {\n")
     sb.append("    writeFields(writer, instance, true, false)\n")
     sb.append("  }\n\n")
-    sb.append(s"  override def writeContentMinimal(writer: JsonWriter, instance: $modelTpe): Boolean = {\n")
+    sb.append(s"  override def writeContentMinimal(writer: com.dslplatform.json.JsonWriter, instance: $modelTpe): Boolean = {\n")
     sb.append("    writeFields(writer, instance, false, false)\n")
     sb.append("  }\n\n")
-    sb.append(s"  private def writeFields(writer: JsonWriter, instance: $modelTpe, full: Boolean, prefixed: Boolean): Boolean = {\n")
+    sb.append(s"  private def writeFields(writer: com.dslplatform.json.JsonWriter, instance: $modelTpe, full: Boolean, prefixed: Boolean): Boolean = {\n")
     sb.append("    var first = !prefixed\n")
     sb.append("    var wrote = false\n")
     sb.append("    def writeSep(): Unit = { if (!first) writer.writeByte(','); first = false }\n")
@@ -827,7 +804,7 @@ object ScalaCodeGenerator {
         val primCheck = arrIdx.map(i => s"actualTypes($i).isInstanceOf[java.lang.Class[_]] && actualTypes($i).asInstanceOf[java.lang.Class[_]].isPrimitive").mkString(" || ")
         sb.append(s"""  private val __primArr: Boolean = $primCheck
 """)
-        sb.append(s"""  private val __arrCtor: java.lang.reflect.Constructor[_] = if (__primArr) classOf[$fq[$targs]].getDeclaredConstructors.find(_.getParameterCount == ${shape.ctorArgs.length}).getOrElse(throw new ConfigurationException("No constructor with ${shape.ctorArgs.length} parameter(s) for reflective array construction")) else null
+        sb.append(s"""  private val __arrCtor: java.lang.reflect.Constructor[_] = if (__primArr) classOf[$fq[$targs]].getDeclaredConstructors.find(_.getParameterCount == ${shape.ctorArgs.length}).getOrElse(throw new com.dslplatform.json.ConfigurationException("No constructor with ${shape.ctorArgs.length} parameter(s) for reflective array construction")) else null
 """)
       }
       delegates.zipWithIndex.foreach { case (k, i) =>
@@ -836,8 +813,8 @@ object ScalaCodeGenerator {
         // the factory constructs per manifest, so a self-reference resolved here would hit the
         // re-entrancy guard
         val lazyPrefix = if (isLazyDelegate(k)) "lazy " else ""
-        sb.append(s"""  private ${lazyPrefix}val delegateReader$i: ReadObject[$t] = { val r = ${delegateLookup(k, expr, reading = true)}.asInstanceOf[ReadObject[$t]]; if (r == null) throw new ConfigurationException("Unable to find reader for delegate $expr") ; r }""").append("\n")
-        sb.append(s"""  private ${lazyPrefix}val delegateWriter$i: WriteObject[$t] = { val r = ${delegateLookup(k, expr, reading = false)}.asInstanceOf[WriteObject[$t]]; if (r == null) throw new ConfigurationException("Unable to find writer for delegate $expr") ; r }""").append("\n")
+        sb.append(s"""  private ${lazyPrefix}val delegateReader$i: com.dslplatform.json.JsonReader.ReadObject[$t] = { val r = ${delegateLookup(k, expr, reading = true)}.asInstanceOf[com.dslplatform.json.JsonReader.ReadObject[$t]]; if (r == null) throw new com.dslplatform.json.ConfigurationException("Unable to find reader for delegate $expr") ; r }""").append("\n")
+        sb.append(s"""  private ${lazyPrefix}val delegateWriter$i: com.dslplatform.json.JsonWriter.WriteObject[$t] = { val r = ${delegateLookup(k, expr, reading = false)}.asInstanceOf[com.dslplatform.json.JsonWriter.WriteObject[$t]]; if (r == null) throw new com.dslplatform.json.ConfigurationException("Unable to find writer for delegate $expr") ; r }""").append("\n")
       }
       // ctor defaults of a generic class are polymorphic companion getters scalac cannot
       // resolve from emitted code: the closure resolves the static forwarder once (the
@@ -855,21 +832,21 @@ object ScalaCodeGenerator {
     if (generic) {
       // generic models are referenced with existential type arguments: the converter serves
       // every instantiation, the actual ones arrive via actualTypes at construction
-      sb.append(s"private class TArrayFormatConverter(json: DslJson[_], actualTypes: Array[java.lang.reflect.Type]) extends FormatConverter[$fq[$targs]] {\n")
+      sb.append(s"private class TArrayFormatConverter(json: com.dslplatform.json.DslJson[_], actualTypes: Array[java.lang.reflect.Type]) extends com.dslplatform.json.runtime.FormatConverter[$fq[$targs]] {\n")
       emitGenericConverterPreamble(sb, shape, fq, delegates)
     } else {
-      sb.append(s"class TArrayFormatConverter(${converterParams(delegates)}) extends FormatConverter[$fq] {\n")
+      sb.append(s"class TArrayFormatConverter(${converterParams(delegates)}) extends com.dslplatform.json.runtime.FormatConverter[$fq] {\n")
       sb.append(lazyDelegateDecls(delegates, "  "))
     }
     val modelTpe = if (generic) s"$fq[$targs]" else fq
-    sb.append(s"  override def read(reader: JsonReader[_]): $modelTpe = {\n")
+    sb.append(s"  override def read(reader: com.dslplatform.json.JsonReader[_]): $modelTpe = {\n")
     sb.append("    if (reader.last() != '[') throw reader.newParseError(\"Expecting '[' for object start\")\n")
     sb.append("    readContent(reader)\n")
     sb.append("  }\n\n")
-    sb.append(s"  override def readContent(reader: JsonReader[_]): $modelTpe = {\n")
+    sb.append(s"  override def readContent(reader: com.dslplatform.json.JsonReader[_]): $modelTpe = {\n")
     arrayReadBody(sb, shape, fq, delegateIndex)
     sb.append("  }\n\n")
-    sb.append(s"  override def write(writer: JsonWriter, instance: $modelTpe): Unit = {\n")
+    sb.append(s"  override def write(writer: com.dslplatform.json.JsonWriter, instance: $modelTpe): Unit = {\n")
     sb.append("    if (instance == null) writer.writeNull()\n")
     sb.append("    else {\n")
     sb.append("      writer.writeByte('[')\n")
@@ -877,10 +854,10 @@ object ScalaCodeGenerator {
     sb.append("      writer.writeByte(']')\n")
     sb.append("    }\n")
     sb.append("  }\n\n")
-    sb.append(s"  override def writeContentFull(writer: JsonWriter, instance: $modelTpe): Unit = {\n")
+    sb.append(s"  override def writeContentFull(writer: com.dslplatform.json.JsonWriter, instance: $modelTpe): Unit = {\n")
     arrayWriteBody(sb, shape, delegateIndex)
     sb.append("  }\n\n")
-    sb.append(s"  override def writeContentMinimal(writer: JsonWriter, instance: $modelTpe): Boolean = {\n")
+    sb.append(s"  override def writeContentMinimal(writer: com.dslplatform.json.JsonWriter, instance: $modelTpe): Boolean = {\n")
     if (shape.fields.isEmpty) sb.append("    false\n")
     else {
       sb.append("    writeContentFull(writer, instance)\n")
@@ -891,17 +868,17 @@ object ScalaCodeGenerator {
   }
 
   private def converterParams(delegates: Seq[FieldKind]): String =
-    ("json: DslJson[_]" +: (readerParamList(delegates) ++ writerParamList(delegates))).mkString(", ")
+    ("json: com.dslplatform.json.DslJson[_]" +: (readerParamList(delegates) ++ writerParamList(delegates))).mkString(", ")
 
   private def readerParamList(delegates: Seq[FieldKind]): Seq[String] =
-    delegates.zipWithIndex.collect { case (k, i) if !isLazyDelegate(k) => s"delegateReader$i: ReadObject[${scalaTypeName(k)}]" }
+    delegates.zipWithIndex.collect { case (k, i) if !isLazyDelegate(k) => s"delegateReader$i: com.dslplatform.json.JsonReader.ReadObject[${scalaTypeName(k)}]" }
 
   private def writerParamList(delegates: Seq[FieldKind]): Seq[String] =
-    delegates.zipWithIndex.collect { case (k, i) if !isLazyDelegate(k) => s"delegateWriter$i: WriteObject[${scalaTypeName(k)}]" }
+    delegates.zipWithIndex.collect { case (k, i) if !isLazyDelegate(k) => s"delegateWriter$i: com.dslplatform.json.JsonWriter.WriteObject[${scalaTypeName(k)}]" }
 
   /** `json` comes along only when the class resolves lazy delegates itself */
   private def readerClassParams(delegates: Seq[FieldKind]): String = {
-    val all = (if (hasLazyDelegates(delegates)) Seq("json: DslJson[_]") else Seq.empty) ++ readerParamList(delegates)
+    val all = (if (hasLazyDelegates(delegates)) Seq("json: com.dslplatform.json.DslJson[_]") else Seq.empty) ++ readerParamList(delegates)
     all.mkString(", ")
   }
 
@@ -959,8 +936,8 @@ object ScalaCodeGenerator {
       if (isLazyDelegate(k)) {
         val t = scalaTypeName(k)
         val expr = javaTypeExpr(k)
-        sb.append(s"""$indent private lazy val delegateReader$i: ReadObject[$t] = { val r = json.tryFindReader($expr).asInstanceOf[ReadObject[$t]]; if (r == null) throw new ConfigurationException("Unable to find reader for delegate $expr") ; r }""").append("\n")
-        sb.append(s"""$indent private lazy val delegateWriter$i: WriteObject[$t] = { val r = json.tryFindWriter($expr).asInstanceOf[WriteObject[$t]]; if (r == null) throw new ConfigurationException("Unable to find writer for delegate $expr") ; r }""").append("\n")
+        sb.append(s"""$indent private lazy val delegateReader$i: com.dslplatform.json.JsonReader.ReadObject[$t] = { val r = json.tryFindReader($expr).asInstanceOf[com.dslplatform.json.JsonReader.ReadObject[$t]]; if (r == null) throw new com.dslplatform.json.ConfigurationException("Unable to find reader for delegate $expr") ; r }""").append("\n")
+        sb.append(s"""$indent private lazy val delegateWriter$i: com.dslplatform.json.JsonWriter.WriteObject[$t] = { val r = json.tryFindWriter($expr).asInstanceOf[com.dslplatform.json.JsonWriter.WriteObject[$t]]; if (r == null) throw new com.dslplatform.json.ConfigurationException("Unable to find writer for delegate $expr") ; r }""").append("\n")
       }
     }
     sb.toString
@@ -984,20 +961,20 @@ object ScalaCodeGenerator {
       if (n.args.isEmpty) s"classOf[${n.scalaName}]"
       else {
         val targs = n.args.map(_ => "_").mkString(", ")
-        s"Generics.makeParameterizedType(classOf[${n.scalaName}[$targs]], ${n.args.map(javaTypeExpr).mkString(", ")})"
+        s"com.dslplatform.json.runtime.Generics.makeParameterizedType(classOf[${n.scalaName}[$targs]], ${n.args.map(javaTypeExpr).mkString(", ")})"
       }
     case l: FieldKind.LazyNested =>
       if (l.args.isEmpty) s"classOf[${l.scalaName}]"
       else {
         val targs = l.args.map(_ => "_").mkString(", ")
-        s"Generics.makeParameterizedType(classOf[${l.scalaName}[$targs]], ${l.args.map(javaTypeExpr).mkString(", ")})"
+        s"com.dslplatform.json.runtime.Generics.makeParameterizedType(classOf[${l.scalaName}[$targs]], ${l.args.map(javaTypeExpr).mkString(", ")})"
       }
-    case o: FieldKind.Option => s"Generics.makeParameterizedType(classOf[Option[_]], ${javaTypeExpr(o.inner)})"
-    case c: FieldKind.Collection => s"Generics.makeParameterizedType(classOf[${c.fqName}[_]], ${javaTypeExpr(c.element)})"
-    case m: FieldKind.Map2 => s"Generics.makeParameterizedType(classOf[scala.collection.immutable.Map[_,_]], ${javaTypeExpr(m.key)}, ${javaTypeExpr(m.value)})"
+    case o: FieldKind.Option => s"com.dslplatform.json.runtime.Generics.makeParameterizedType(classOf[Option[_]], ${javaTypeExpr(o.inner)})"
+    case c: FieldKind.Collection => s"com.dslplatform.json.runtime.Generics.makeParameterizedType(classOf[${c.fqName}[_]], ${javaTypeExpr(c.element)})"
+    case m: FieldKind.Map2 => s"com.dslplatform.json.runtime.Generics.makeParameterizedType(classOf[scala.collection.immutable.Map[_,_]], ${javaTypeExpr(m.key)}, ${javaTypeExpr(m.value)})"
     case a: FieldKind.ArrayOf =>
       if (FieldKind.containsTypeParam(a))
-        s"Generics.makeArrayType(${javaTypeExpr(a.element)})"
+        s"com.dslplatform.json.runtime.Generics.makeArrayType(${javaTypeExpr(a.element)})"
       else s"classOf[${scalaTypeName(a)}]"
     case d: FieldKind.Delegate => s"classOf[${d.scalaType}]"
     // a @JsonConverter target inside a wrapper (Option/Collection/…): the wrapper resolves
@@ -1213,7 +1190,7 @@ object ScalaCodeGenerator {
     } else if (isCoercing(f)) {
       s"if (instance.${ident(f.name)} == null) ${defaultWriteExpr(f, idx)} else $plain"
     } else if (canBeNullKind(f.kind)) {
-      s"""if (instance.${ident(f.name)} == null) throw new ConfigurationException("Property '${f.name}' is not allowed to be null"); $plain"""
+      s"""if (instance.${ident(f.name)} == null) throw new com.dslplatform.json.ConfigurationException("Property '${f.name}' is not allowed to be null"); $plain"""
     } else {
       plain
     }

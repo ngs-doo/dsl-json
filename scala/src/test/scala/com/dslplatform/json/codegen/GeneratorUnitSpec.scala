@@ -276,9 +276,9 @@ class GeneratorUnitSpec extends Specification {
     "emits lazy delegate resolution for a recursive reference" >> {
       val src = ScalaCodeGenerator.build(shapeOf(classOf[models.TRecursiveNode]).getOrElse(sys.error("expected a shape")), "_TRecursiveNode_DslJsonConverter")
       // the reader resolves the recursive delegate on first use
-      src must contain("class TRecursiveNodeReader(json: DslJson[_])")
-      src must contain("private lazy val delegateReader0: ReadObject[Option[com.dslplatform.json.codegen.models.TRecursiveNode]]")
-      src must contain("private lazy val delegateWriter0: WriteObject[Option[com.dslplatform.json.codegen.models.TRecursiveNode]]")
+      src must contain("class TRecursiveNodeReader(json: com.dslplatform.json.DslJson[_])")
+      src must contain("private lazy val delegateReader0: com.dslplatform.json.JsonReader.ReadObject[Option[com.dslplatform.json.codegen.models.TRecursiveNode]]")
+      src must contain("private lazy val delegateWriter0: com.dslplatform.json.JsonWriter.WriteObject[Option[com.dslplatform.json.codegen.models.TRecursiveNode]]")
       // an unresolvable delegate fails loudly instead of NPE-ing mid-parse
       src must contain("ConfigurationException")
       // no gate, no constructor argument
@@ -321,7 +321,19 @@ class GeneratorUnitSpec extends Specification {
         isCase = true)
       val src = ScalaCodeGenerator.build(shape, "_TRootModel_DslJsonConverter")
       src must not contain "package "
-      src must startWith("import com.dslplatform.json.")
+      src must startWith("class _TRootModel_DslJsonConverter")
+    }
+
+    "emits no imports — library types are written out in full" >> {
+      // generated sources carry no import statements at all (the Java processor's output does not
+      // either), so there is no import list to keep in step with the shapes and nothing for a
+      // -Ywarn-unused/-Xfatal-warnings build to flag
+      val shape = shapeOf(classOf[models.TBareStrict]).getOrElse(sys.error("no shape"))
+      val src = ScalaCodeGenerator.build(shape, "_X_DslJsonConverter")
+      src must not contain "import "
+      src must contain("extends com.dslplatform.json.Configuration")
+      src must contain("com.dslplatform.json.JsonReader.ReadObject[")
+      src must contain("com.dslplatform.json.StringConverter.deserializeNullable")
     }
 
     "a @JsonConverter target inside a wrapper gets the target type in the delegate lookup" >> {
@@ -504,7 +516,7 @@ class GeneratorUnitSpec extends Specification {
     "emits code covering all supported types" >> {
       val shape = shapeOf(classOf[models.TAll]).get
       val src = ScalaCodeGenerator.build(shape, "_TAll_DslJsonConverter")
-      src must contain("class _TAll_DslJsonConverter extends Configuration")
+      src must contain("class _TAll_DslJsonConverter extends com.dslplatform.json.Configuration")
       src must contain("NumberConverter.deserializeInt(reader)")
       src must contain("NumberConverter.deserializeLong(reader)")
       src must contain("NumberConverter.deserializeDouble(reader)")
@@ -619,8 +631,8 @@ class GeneratorUnitSpec extends Specification {
       // bindable plain class: the reader doubles as the binder — read binds into a
       // fresh instance, bind fills the given one (Java's FormatConverter pattern)
       src must contain("bind(reader, new com.dslplatform.json.codegen.models.TPlain())")
-      src must contain("def bind(reader: JsonReader[_], inst: com.dslplatform.json.codegen.models.TPlain): com.dslplatform.json.codegen.models.TPlain")
-      src must contain("inst.x = NumberConverter.deserializeInt(reader)")
+      src must contain("def bind(reader: com.dslplatform.json.JsonReader[_], inst: com.dslplatform.json.codegen.models.TPlain): com.dslplatform.json.codegen.models.TPlain")
+      src must contain("inst.x = com.dslplatform.json.NumberConverter.deserializeInt(reader)")
       src must contain("inst\n")
       src must not contain "var x = 0"
     }
@@ -640,7 +652,7 @@ class GeneratorUnitSpec extends Specification {
     "emits mixin factories only for participants" >> {
       val shape = shapeOf(classOf[models.TPoint]).getOrElse(sys.error("expected a shape"))
       val src = ScalaCodeGenerator.build(shape, "_TPoint_DslJsonConverter", mixinParticipant = true)
-      src must contain("def mixinObjectFormat(json: DslJson[_]): FormatConverter[com.dslplatform.json.codegen.models.TPoint]")
+      src must contain("def mixinObjectFormat(json: com.dslplatform.json.DslJson[_]): com.dslplatform.json.runtime.FormatConverter[com.dslplatform.json.codegen.models.TPoint]")
       src must contain("class TObjectFormatConverter")
       src must contain("json.tryFindReader(classOf[com.dslplatform.json.codegen.models.TColor])")
       // non-participant emission stays free of mixin plumbing
@@ -653,12 +665,12 @@ class GeneratorUnitSpec extends Specification {
         shapeOf(classOf[models.TPoint]).get,
         shapeOf(classOf[models.TRect]).get))
       val src = ScalaCodeGenerator.buildMixin(mixin, "_TShape_DslJsonConverter")
-      src must contain("class _TShape_DslJsonConverter extends Configuration")
+      src must contain("class _TShape_DslJsonConverter extends com.dslplatform.json.Configuration")
       src must contain("new com.dslplatform.json.codegen.models._TCircle_DslJsonConverter().mixinObjectFormat(json)")
       src must contain("new com.dslplatform.json.codegen.models._TRect_DslJsonConverter().mixinArrayFormat(json)")
-      src must contain("new FormatDescription(classOf[com.dslplatform.json.codegen.models.TRect], p2o, p2a, true, \"com.dslplatform.json.codegen.models.TRect\", json)")
-      src must contain("new MixinDescription(classOf[com.dslplatform.json.codegen.models.TShape], json, descs.toArray)")
-      src must contain("class StrictReader(private val description: MixinDescription[com.dslplatform.json.codegen.models.TShape]) extends ReadObject[com.dslplatform.json.codegen.models.TShape]")
+      src must contain("new com.dslplatform.json.runtime.FormatDescription(classOf[com.dslplatform.json.codegen.models.TRect], p2o, p2a, true, \"com.dslplatform.json.codegen.models.TRect\", json)")
+      src must contain("new com.dslplatform.json.runtime.MixinDescription(classOf[com.dslplatform.json.codegen.models.TShape], json, descs.toArray)")
+      src must contain("class StrictReader(private val description: com.dslplatform.json.runtime.MixinDescription[com.dslplatform.json.codegen.models.TShape]) extends com.dslplatform.json.JsonReader.ReadObject[com.dslplatform.json.codegen.models.TShape]")
       src must contain("json.registerReader(classOf[com.dslplatform.json.codegen.models.TShape], new StrictReader(description))")
       src must contain("json.registerWriter(classOf[com.dslplatform.json.codegen.models.TShape], description)")
     }
@@ -669,7 +681,7 @@ class GeneratorUnitSpec extends Specification {
         shapeOf(classOf[models.TAliasCustom]).get),
         Some("com.dslplatform.json.codegen.models.TAliasDefault"))
       val src = ScalaCodeGenerator.buildMixin(mixin, "_TAlias_DslJsonConverter")
-      src must contain("new MixinWriter(classOf[com.dslplatform.json.codegen.models.TAlias], json, descs.toArray)")
+      src must contain("new com.dslplatform.json.runtime.MixinWriter(classOf[com.dslplatform.json.codegen.models.TAlias], json, descs.toArray)")
       src must contain("json.registerWriter(classOf[com.dslplatform.json.codegen.models.TAlias], writer)")
       src must contain("json.tryFindReader(classOf[com.dslplatform.json.codegen.models.TAliasDefault])")
       src must contain("json.registerReader(classOf[com.dslplatform.json.codegen.models.TAlias], targetReader)")
@@ -681,16 +693,16 @@ class GeneratorUnitSpec extends Specification {
         shapeOf(classOf[models.TKindCircle]).get,
         shapeOf(classOf[models.TKindRect]).get), None, Some("kind"), None)
       val src = ScalaCodeGenerator.buildMixin(mixin, "_TKind_DslJsonConverter")
-      src must contain("new MixinDescription(classOf[com.dslplatform.json.codegen.models.TKind], json, \"kind\", descs.toArray)")
-      src must contain("new FormatDescription(classOf[com.dslplatform.json.codegen.models.TKindCircle], p0o, null, true, \"circle\", json)")
-      src must contain("new FormatDescription(classOf[com.dslplatform.json.codegen.models.TKindRect], p1o, null, true, \"rect\", json)")
+      src must contain("new com.dslplatform.json.runtime.MixinDescription(classOf[com.dslplatform.json.codegen.models.TKind], json, \"kind\", descs.toArray)")
+      src must contain("new com.dslplatform.json.runtime.FormatDescription(classOf[com.dslplatform.json.codegen.models.TKindCircle], p0o, null, true, \"circle\", json)")
+      src must contain("new com.dslplatform.json.runtime.FormatDescription(classOf[com.dslplatform.json.codegen.models.TKindRect], p1o, null, true, \"rect\", json)")
     }
 
     "emits a failing reader for write-only mixins" >> {
       val mixin = MixinShape("com.dslplatform.json.codegen.models.TOut", Seq(
         shapeOf(classOf[models.TOutImpl]).get), None, None, Some("EXCLUDE"))
       val src = ScalaCodeGenerator.buildMixin(mixin, "_TOut_DslJsonConverter")
-      src must contain("new MixinWriter(classOf[com.dslplatform.json.codegen.models.TOut], json, descs.toArray)")
+      src must contain("new com.dslplatform.json.runtime.MixinWriter(classOf[com.dslplatform.json.codegen.models.TOut], json, descs.toArray)")
       src must contain("json.registerWriter(classOf[com.dslplatform.json.codegen.models.TOut], writer)")
       src must contain("Unable to find reader for com.dslplatform.json.codegen.models.TOut")
       src must not contain "MixinDescription"

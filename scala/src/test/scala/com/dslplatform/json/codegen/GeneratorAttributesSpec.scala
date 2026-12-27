@@ -100,8 +100,8 @@ class GeneratorAttributesSpec extends Specification {
       shape.fields.map(f => (f.name, f.nullable)) must_=== Seq("s" -> Some(false))
       val src = build(classOf[models.TNullableIgnored])
       src must contain("var s: String = " + "\"\"")
-      src must contain("if (reader.wasNull()) \"\" else StringConverter.deserializeNullable(reader)")
-      src must contain("if (instance.s == null) StringConverter.serialize(\"\", writer) else StringConverter.serializeNullable(instance.s, writer)")
+      src must contain("if (reader.wasNull()) \"\" else com.dslplatform.json.StringConverter.deserializeNullable(reader)")
+      src must contain("if (instance.s == null) com.dslplatform.json.StringConverter.serialize(\"\", writer) else com.dslplatform.json.StringConverter.serializeNullable(instance.s, writer)")
       // no null checks are emitted — coercion replaces them
       src must not contain "not allowed to be null"
       src must not contain "ConfigurationException"
@@ -229,8 +229,8 @@ class GeneratorAttributesSpec extends Specification {
     "writes includeToMinimal ALWAYS properties unconditionally" >> {
       val src = build(classOf[models.TAlwaysAttr])
       src must contain("""
-      writeSep(); writer.writeAscii("\"always\":"); StringConverter.serializeNullable(instance.always, writer)""")
-      src must contain("writeSep(); writer.writeAscii(\"\\\"alwaysZero\\\":\"); NumberConverter.serialize(instance.alwaysZero, writer)")
+      writeSep(); writer.writeAscii("\"always\":"); com.dslplatform.json.StringConverter.serializeNullable(instance.always, writer)""")
+      src must contain("writeSep(); writer.writeAscii(\"\\\"alwaysZero\\\":\"); com.dslplatform.json.NumberConverter.serialize(instance.alwaysZero, writer)")
       src must contain("if (instance.opt != null || alwaysSerialize)")
     }
 
@@ -270,7 +270,7 @@ class GeneratorAttributesSpec extends Specification {
     "emits plain class attributes with custom names and mandatory checks" >> {
       val src = build(classOf[models.TPlainAttr])
       src must contain("""writer.writeAscii("\"px_json\":")""")
-      src must contain("inst.px = NumberConverter.deserializeInt(reader)")
+      src must contain("inst.px = com.dslplatform.json.NumberConverter.deserializeInt(reader)")
       src must contain("var __seen_px = false")
       src must contain("if (!__seen_px) {")
       src must not contain "hidden"

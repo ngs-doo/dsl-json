@@ -146,7 +146,7 @@ class GeneratorClassOptionsSpec extends Specification {
 
     "wires delegates into array converters" >> {
       val src = build(classOf[models.TArrayDelegates])
-      src must contain("delegateReader0: ReadObject[scala.collection.immutable.List[String]]")
+      src must contain("delegateReader0: com.dslplatform.json.JsonReader.ReadObject[scala.collection.immutable.List[String]]")
       src must contain("Generics.makeParameterizedType(classOf[scala.collection.immutable.List[_]], classOf[String])")
     }
 
@@ -162,10 +162,11 @@ class GeneratorClassOptionsSpec extends Specification {
   "dual format code generation" >> {
     "registers a FormatDescription with the primary format first" >> {
       val src = build(classOf[models.TDualObjectFirst])
-      src must contain("import com.dslplatform.json.runtime.{FormatConverter, FormatDescription, Generics}")
+      // no imports at all — the library types are written out in full
+      src must not contain "import "
       src must contain("new TObjectFormatConverter(json)")
       src must contain("new TArrayFormatConverter(json)")
-      src must contain("""new FormatDescription(classOf[com.dslplatform.json.codegen.models.TDualObjectFirst], objectConverter, arrayConverter, true, "TDualObjectFirst", json)""")
+      src must contain("""new com.dslplatform.json.runtime.FormatDescription(classOf[com.dslplatform.json.codegen.models.TDualObjectFirst], objectConverter, arrayConverter, true, "TDualObjectFirst", json)""")
       src must contain("json.registerReader(classOf[com.dslplatform.json.codegen.models.TDualObjectFirst], description)")
       src must contain("json.registerWriter(classOf[com.dslplatform.json.codegen.models.TDualObjectFirst], description)")
       // both parse strategies are present
